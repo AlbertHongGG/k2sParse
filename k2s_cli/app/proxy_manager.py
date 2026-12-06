@@ -25,7 +25,7 @@ def _emit(cb: StatusCallback | None, message: str) -> None:
 
 
 class ProxyManager:
-    """Coordinates cache-first proxy loading, online sources, and health checking."""
+    """Coordinates cache-first proxy loading, online sources, and eligibility checking."""
 
     def __init__(
         self,
@@ -37,10 +37,13 @@ class ProxyManager:
         self.cache = ProxyCache(config.proxy_cache_file, ttl_sec=config.proxy_cache_ttl_sec)
         self._checker = checker
 
-    def _get_checker(self) -> ProxyChecker:
-        return self._checker or K2SProxyChecker(
+    def _get_checker(self, *, probe_file_id: str | None = None) -> ProxyChecker:
+        if self._checker is not None:
+            return self._checker
+        return K2SProxyChecker(
             domain=self.config.api_domain,
             timeout_sec=self.config.proxy_check_timeout_sec,
+            probe_file_id=probe_file_id,
         )
 
     def _save_healthy(self, results: list[HealthResult]) -> None:
@@ -56,6 +59,7 @@ class ProxyManager:
         self,
         *,
         concurrency: int | None = None,
+        probe_file_id: str | None = None,
         save_cache: bool = True,
         on_status: StatusCallback | None = None,
         on_progress: CheckProgressCallback | None = None,
@@ -66,8 +70,8 @@ class ProxyManager:
             return []
 
         endpoints = [e.endpoint for e in entries]
-        _emit(on_status, f"Rechecking {len(endpoints)} cached proxies...")
-        results = await self._get_checker().check_many(
+        _emit(on_status, f"Checking {len(endpoints)} cached proxies...")
+        results = await self._get_checker(probe_file_id=probe_file_id).check_many(
             endpoints,
             concurrency=concurrency or self.config.proxy_check_concurrency,
             on_progress=on_progress,
@@ -82,6 +86,7 @@ class ProxyManager:
         sources: list[str],
         concurrency: int | None = None,
         target_healthy: int | None = None,
+        probe_file_id: str | None = None,
         save_cache: bool = True,
         on_status: StatusCallback | None = None,
         on_progress: CheckProgressCallback | None = None,
@@ -111,7 +116,7 @@ class ProxyManager:
             return []
 
         _emit(on_status, f"Checking up to {len(candidates)} candidate proxies...")
-        results = await self._get_checker().check_many(
+        results = await self._get_checker(probe_file_id=probe_file_id).check_many(
             candidates,
             concurrency=concurrency or self.config.proxy_check_concurrency,
             target_healthy=target_healthy,
@@ -130,6 +135,7 @@ class ProxyManager:
         refresh: bool = False,
         include_direct: bool = True,
         target_healthy: int | None = None,
+        probe_file_id: str | None = None,
         on_status: StatusCallback | None = None,
         on_progress: CheckProgressCallback | None = None,
     ) -> ProxyPool:
@@ -138,7 +144,7 @@ class ProxyManager:
 
         if not refresh:
             fresh_entries = self.cache.load(ignore_ttl=False)
-            if fresh_entries:
+            if fresh_entries and probe_file_id is None:
                 _emit(on_status, f"Using {len(fresh_entries)} cached healthy proxies.")
                 for entry in fresh_entries:
                     endpoints.append(entry.endpoint)
@@ -150,9 +156,10 @@ class ProxyManager:
                     initial_latencies=latencies,
                 )
 
-            stale_entries = self.cache.load(ignore_ttl=True)
-            if stale_entries:
+            cached_entries = fresh_entries or self.cache.load(ignore_ttl=True)
+            if cached_entries:
                 rechecked = await self.recheck_cached(
+                    probe_file_id=probe_file_id,
                     save_cache=True,
                     on_status=on_status,
                     on_progress=on_progress,
@@ -163,7 +170,7 @@ class ProxyManager:
                         if r.latency_ms is not None:
                             latencies[r.endpoint.uri] = r.latency_ms
                 if endpoints:
-                    _emit(on_status, f"Recheck found {len(endpoints)} healthy proxies.")
+                    _emit(on_status, f"Found {len(endpoints)} eligible proxies from cache.")
                     return ProxyPool(
                         endpoints,
                         include_direct=include_direct,
@@ -174,6 +181,7 @@ class ProxyManager:
             results = await self.refresh(
                 sources=sources,
                 target_healthy=target_healthy,
+                probe_file_id=probe_file_id,
                 save_cache=True,
                 on_status=on_status,
                 on_progress=on_progress,

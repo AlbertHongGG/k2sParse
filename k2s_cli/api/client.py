@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import re
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -8,6 +10,8 @@ import httpx
 
 from ..errors import InvalidURLError, K2SAPIError, NonJSONResponseError, map_api_error
 from ..models import DIRECT, CaptchaChallenge, DownloadTicket, FileInfo, ProxyEndpoint
+
+logger = logging.getLogger(__name__)
 
 _URL_PATTERN = re.compile(
     r"^https?://(?:www\.)?(?:k2s\.cc|keep2share\.cc|tezfiles\.com|fboom\.me)/file/([a-zA-Z0-9]+)",
@@ -82,11 +86,21 @@ class K2SClient:
         proxy: ProxyEndpoint = DIRECT,
     ) -> dict[str, Any]:
         client = self._get_client(proxy)
+        started = time.monotonic()
         resp = await client.post(f"{self.base_url}/{endpoint}", json=payload)
+        elapsed_ms = (time.monotonic() - started) * 1000.0
 
         try:
             data = resp.json()
         except ValueError as exc:
+            logger.debug(
+                "POST /%s via %s -> non-JSON HTTP %d (%.0fms): %s",
+                endpoint,
+                proxy.label,
+                resp.status_code,
+                elapsed_ms,
+                resp.text[:160],
+            )
             raise NonJSONResponseError(
                 resp.status_code,
                 resp.headers.get("Content-Type"),
@@ -94,6 +108,14 @@ class K2SClient:
             ) from exc
 
         if not isinstance(data, dict):
+            logger.debug(
+                "POST /%s via %s -> unexpected JSON %s HTTP %d (%.0fms)",
+                endpoint,
+                proxy.label,
+                type(data).__name__,
+                resp.status_code,
+                elapsed_ms,
+            )
             raise NonJSONResponseError(
                 resp.status_code,
                 resp.headers.get("Content-Type"),
@@ -101,8 +123,26 @@ class K2SClient:
             )
 
         if data.get("status") == "error" or resp.status_code >= 400:
-            raise map_api_error(data, http_status=resp.status_code)
+            err = map_api_error(data, http_status=resp.status_code)
+            logger.debug(
+                "POST /%s via %s -> HTTP %d (%.0fms) error=%s code=%s msg=%r",
+                endpoint,
+                proxy.label,
+                resp.status_code,
+                elapsed_ms,
+                type(err).__name__,
+                err.error_code,
+                data.get("message"),
+            )
+            raise err
 
+        logger.debug(
+            "POST /%s via %s -> HTTP %d (%.0fms) ok",
+            endpoint,
+            proxy.label,
+            resp.status_code,
+            elapsed_ms,
+        )
         return data
 
     async def test(self, *, proxy: ProxyEndpoint = DIRECT) -> bool:

@@ -66,7 +66,7 @@ uv run k2s download <URL_OR_FILE_ID> [參數]
 | 參數 | 簡寫 | 預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
 | `--concurrency N` | `-c` | `8` | 併發下載連線數 |
-| `--chunk-size SIZE` | — | `16M` | 單一分塊大小（如 `8M`、`16M`、`512KB`） |
+| `--chunk-size SIZE` | — | `4M` | 單一分塊大小（如 `4M`、`8M`、`512KB`） |
 | `--max-wait SEC` | — | `45` | 單一 IP 冷卻等待上限（超過此秒數直接換下一個 Proxy） |
 
 ### Proxy 與驗證碼設定
@@ -81,7 +81,8 @@ uv run k2s download <URL_OR_FILE_ID> [參數]
 | 參數 | 簡寫 | 預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
 | `--config PATH` | — | 系統預設 | 指定自訂 `config.toml` 路徑 |
-| `--verbose` | `-v` | `False` | 顯示 Debug 日誌 |
+| `--verbose` | `-v` | `False` | 寫入毫秒級詳細除錯日誌到 `k2s_debug.log`（不干擾進度條） |
+| `--log-file PATH` | — | `k2s_debug.log`（啟用 `-v` 時） | 指定自訂除錯日誌輸出路徑 |
 
 **範例：**
 ```powershell
@@ -113,6 +114,7 @@ uv run k2s proxy check [參數]
 | :--- | :--- | :--- | :--- |
 | `--source NAME` | `-s` | `proxyscrape` | 指定 Proxy 來源名稱（可重複帶入多個） |
 | `--cached` | — | `False` | 僅快速覆驗本機快取內的節點並剔除失效者（不重抓線上清單） |
+| `--file-id URL_OR_ID` | — | 無 | 改打 `getUrl` 驗證是否具該檔案的下載資格（直接剔除被封鎖的 `errorCode 42` 節點） |
 | `--target-healthy N` | `-n` | `0`（全測） | 測到 `N` 個可用節點即提前結束 |
 | `--concurrency N` | `-c` | `50` | 測活併發數 |
 | `--no-save` | — | `False` | 僅顯示結果，不寫入本機快取 |

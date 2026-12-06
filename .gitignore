@@ -30,6 +30,7 @@ htmlcov/
 k2s_captcha_*.png
 proxies.txt
 urls.json
+k2s_debug.log
 *.log
 
 # Environment variables & secrets

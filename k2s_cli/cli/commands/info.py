@@ -11,17 +11,21 @@ from rich.table import Table
 from ...app import fetch_file_info
 from ...config import load_config
 from ...errors import K2SCLIError
-from ..formatters import configure_logging, console, err_console, human_bytes
+from ...logging_setup import setup_logging
+from ..formatters import console, err_console, human_bytes
 
 
 def info(
     url: str = typer.Argument(..., help="K2S file URL or file ID."),
     as_json: bool = typer.Option(False, "--json", help="Output raw JSON."),
     config_file: Path | None = typer.Option(None, "--config", help="Path to config.toml."),
-    verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Write debug logs to file."),
+    log_file: Path | None = typer.Option(None, "--log-file", help="Custom debug log file path."),
 ) -> None:
     """Inspect file metadata from Keep2Share API v2."""
-    configure_logging(verbose)
+    log_path = setup_logging(verbose=verbose, log_file=log_file)
+    if log_path is not None and not as_json:
+        console.print(f"[dim]Debug log: {log_path}[/dim]")
     cfg = load_config(config_file)
     try:
         file_info = asyncio.run(fetch_file_info(cfg, url))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 
@@ -7,13 +8,13 @@ import httpx
 import pytest
 
 from k2s_cli.errors import ChecksumMismatchError
-from k2s_cli.models import DIRECT, ProxyEndpoint
+from k2s_cli.models import ProxyEndpoint
 from k2s_cli.proxy.pool import ProxyPool
 from k2s_cli.transfer import DownloadEngine, build_chunks, parse_size, verify_file
 
 
 def test_parse_size():
-    assert parse_size("16M") == 16 * 1024 * 1024
+    assert parse_size("4M") == 4 * 1024 * 1024
     assert parse_size("512KB") == 512 * 1024
     assert parse_size("1024") == 1024
     with pytest.raises(ValueError):
@@ -34,24 +35,36 @@ def test_build_chunks_exact_coverage():
     assert sum(c.size for c in chunks) == 1000
 
 
-async def test_chunked_download_and_resume(tmp_path):
+async def test_chunked_download_subchunk_resume(tmp_path):
     payload = bytes((i * 17) % 256 for i in range(1000))
-    calls_for_chunk2 = 0
+    seen_ranges: list[str] = []
+
+    class _PartialStream(httpx.AsyncByteStream):
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        async def __aiter__(self):
+            yield self._data[:150]
+            raise httpx.ReadError("Simulated mid-chunk drop")
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal calls_for_chunk2
         if request.method == "HEAD":
             return httpx.Response(
                 200,
                 headers={"Content-Length": str(len(payload)), "Accept-Ranges": "bytes"},
             )
         rng = request.headers.get("Range", "")
+        seen_ranges.append(rng)
         m = re.match(r"bytes=(\d+)-(\d+)", rng)
         assert m is not None
         start, end = int(m.group(1)), int(m.group(2))
-        if start == 600 and calls_for_chunk2 == 0:
-            calls_for_chunk2 += 1
-            return httpx.Response(503, text="Temporary error")
+        if start == 600:
+            # Drop after yielding 150 bytes; next attempt must resume from 750!
+            return httpx.Response(
+                206,
+                stream=_PartialStream(payload[start : end + 1]),
+                headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+            )
         return httpx.Response(
             206,
             content=payload[start : end + 1],
@@ -59,9 +72,12 @@ async def test_chunked_download_and_resume(tmp_path):
         )
 
     transport = httpx.MockTransport(handler)
-    pool = ProxyPool([DIRECT], include_direct=True)
+    p1 = ProxyEndpoint.parse("socks5://1.1.1.1:1080")
+    p2 = ProxyEndpoint.parse("socks5://2.2.2.2:1080")
+    pool = ProxyPool([p1, p2], include_direct=False)
     engine = DownloadEngine(
-        max_chunk_retries=3,
+        max_chunk_retries=5,
+        min_speed_bps=0,
         transport_factory=lambda _: transport,
     )
     out_file = tmp_path / "test.bin"
@@ -76,6 +92,7 @@ async def test_chunked_download_and_resume(tmp_path):
 
     assert result == out_file
     assert out_file.read_bytes() == payload
+    assert "bytes=750-899" in seen_ranges
     assert not out_file.with_name("test.bin.part").exists()
     assert not out_file.with_name("test.bin.k2s.meta.json").exists()
 
@@ -83,6 +100,67 @@ async def test_chunked_download_and_resume(tmp_path):
     verify_file(out_file, expected_size=len(payload), expected_md5=expected_md5)
     with pytest.raises(ChecksumMismatchError):
         verify_file(out_file, expected_size=len(payload) + 1)
+
+
+async def test_slow_proxy_eviction_and_fast_takeover(tmp_path):
+    payload = b"X" * 1000
+    slow_ep = ProxyEndpoint.parse("socks5://1.1.1.1:1080")
+    fast_ep = ProxyEndpoint.parse("socks5://2.2.2.2:1080")
+
+    class _SlowStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"X" * 10
+            await asyncio.sleep(0.15)
+            yield b"X" * 10
+
+    def factory(ep: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "HEAD":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Length": str(len(payload)), "Accept-Ranges": "bytes"},
+                )
+            rng = request.headers.get("Range", "")
+            m = re.match(r"bytes=(\d+)-(\d+)", rng)
+            assert m is not None
+            start, end = int(m.group(1)), int(m.group(2))
+            if ep == slow_ep:
+                return httpx.Response(
+                    206,
+                    stream=_SlowStream(),
+                    headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+                )
+            return httpx.Response(
+                206,
+                content=payload[start : end + 1],
+                headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+            )
+
+        return httpx.MockTransport(handler)
+
+    pool = ProxyPool(
+        [slow_ep, fast_ep],
+        include_direct=False,
+        initial_latencies={slow_ep.uri: 5.0, fast_ep.uri: 50.0},
+    )
+    engine = DownloadEngine(
+        min_speed_bps=50_000,
+        speed_grace_sec=0.05,
+        max_chunk_retries=5,
+        transport_factory=factory,
+    )
+    out_file = tmp_path / "evict.bin"
+    await engine.download(
+        file_id="f_slow",
+        urls=["https://dl.k2s.cc/file"],
+        target_path=out_file,
+        proxy_pool=pool,
+        concurrency=2,
+        chunk_size=500,
+    )
+    assert out_file.read_bytes() == payload
+    snap = {item["uri"]: item for item in pool.snapshot()}
+    assert snap[fast_ep.uri]["throughput_kbps"] > 0
 
 
 async def test_single_stream_fallback_when_range_ignored(tmp_path):

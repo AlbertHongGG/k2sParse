@@ -159,7 +159,7 @@ async def test_proxy_pool_lease_and_cooldown():
 
     async with pool.acquire() as lease2:
         assert lease2.endpoint == p2
-        lease2.mark_success(20.0)
+        lease2.mark_success(throughput_bps=120_000.0)
 
     assert pool.available_count() == 1
 
@@ -170,3 +170,81 @@ async def test_proxy_pool_lease_and_cooldown():
     with pytest.raises(NoWorkingProxyError):
         async with pool.acquire(wait_timeout=0.05):
             pass
+
+
+async def test_proxy_pool_prefers_high_throughput_and_respects_exclude_uris():
+    fast = ProxyEndpoint.parse("socks5://1.1.1.1:1080")
+    slow = ProxyEndpoint.parse("socks5://2.2.2.2:1080")
+    untested = ProxyEndpoint.parse("socks5://3.3.3.3:1080")
+
+    pool = ProxyPool(
+        [untested, slow, fast],
+        include_direct=False,
+        initial_latencies={untested.uri: 5.0, slow.uri: 50.0, fast.uri: 200.0},
+    )
+
+    async with pool.acquire(exclude_uris={untested.uri, slow.uri}) as l_fast:
+        assert l_fast.endpoint == fast
+        l_fast.mark_success(throughput_bps=500_000.0)
+
+    async with pool.acquire(exclude_uris={untested.uri, fast.uri}) as l_slow:
+        assert l_slow.endpoint == slow
+        l_slow.mark_success(throughput_bps=30_000.0)
+
+    # Even though untested has the lowest connect latency (5ms), proven fast proxy wins
+    async with pool.acquire() as best:
+        assert best.endpoint == fast
+
+    # Excluding all raises immediately
+    with pytest.raises(NoWorkingProxyError):
+        async with pool.acquire(exclude_uris={fast.uri, slow.uri, untested.uri}):
+            pass
+
+
+async def test_k2s_proxy_checker_probe_file_id_filters_blocked_ips():
+    ok_ep = ProxyEndpoint.parse("socks5://1.1.1.1:1080")
+    blocked_ep = ProxyEndpoint.parse("socks5://2.2.2.2:1080")
+    cooldown_ep = ProxyEndpoint.parse("socks5://3.3.3.3:1080")
+
+    def factory(ep: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path.endswith("/getUrl")
+            if ep == ok_ep:
+                return httpx.Response(406, json={"status": "error", "errorCode": 31})
+            if ep == blocked_ep:
+                return httpx.Response(406, json={"status": "error", "errorCode": 42})
+            return httpx.Response(406, json={"status": "error", "errorCode": 41})
+
+        return httpx.MockTransport(handler)
+
+    checker = K2SProxyChecker(probe_file_id="3157e50285e33", transport_factory=factory)
+    results = await checker.check_many([ok_ep, blocked_ep, cooldown_ep], concurrency=3)
+    by_uri = {r.endpoint.uri: r for r in results}
+    assert by_uri[ok_ep.uri].ok is True
+    assert by_uri[blocked_ep.uri].ok is False
+    assert "42" in (by_uri[blocked_ep.uri].error or "")
+    assert by_uri[cooldown_ep.uri].ok is False
+    assert "41" in (by_uri[cooldown_ep.uri].error or "")
+
+
+async def test_proxy_pool_enforces_max_in_flight_per_proxy():
+    import asyncio
+
+    p1 = ProxyEndpoint.parse("socks5://1.1.1.1:1080")
+    pool = ProxyPool([p1], include_direct=False, max_in_flight_per_proxy=1)
+
+    order: list[str] = []
+
+    async def hold():
+        async with pool.acquire(wait_timeout=1.0):
+            order.append("acquired_1")
+            await asyncio.sleep(0.08)
+            order.append("releasing_1")
+
+    async def waiter():
+        await asyncio.sleep(0.01)
+        async with pool.acquire(wait_timeout=1.0):
+            order.append("acquired_2")
+
+    await asyncio.gather(hold(), waiter())
+    assert order == ["acquired_1", "releasing_1", "acquired_2"]

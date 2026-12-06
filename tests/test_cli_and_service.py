@@ -38,10 +38,12 @@ def test_cli_help_and_proxy_sources():
     assert chk_help.exit_code == 0
     assert "--cached" in chk_help.stdout
     assert "--target-healthy" in chk_help.stdout
+    assert "--file-id" in chk_help.stdout
 
     dl_help = runner.invoke(app, ["download", "--help"])
     assert dl_help.exit_code == 0
     assert "--refresh-proxies" in dl_help.stdout
+    assert "--log-file" in dl_help.stdout
 
 
 def test_cli_auth_status_and_info(tmp_path, monkeypatch):

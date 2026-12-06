@@ -78,6 +78,7 @@ class DownloadUseCase:
                 refresh=refresh_proxies,
                 include_direct=include_direct,
                 target_healthy=max(workers * 3, 15),
+                probe_file_id=file_id,
                 on_status=reporter.on_status,
                 on_progress=on_check_progress,
             )
@@ -96,6 +97,8 @@ class DownloadUseCase:
             user_agent=self.config.user_agent,
             request_timeout_sec=self.config.request_timeout_sec,
             stall_timeout_sec=self.config.stall_timeout_sec,
+            min_speed_bps=self.config.min_speed_bps,
+            speed_grace_sec=self.config.speed_grace_sec,
             reporter=reporter,
         )
         final_path = await engine.download(

@@ -9,9 +9,10 @@ from ...app import DownloadUseCase
 from ...captcha import TerminalCaptchaPrompter
 from ...config import load_config
 from ...errors import K2SCLIError
+from ...logging_setup import setup_logging
 from ...proxy import source_names
 from ...transfer import parse_size
-from ..formatters import configure_logging, console, err_console
+from ..formatters import console, err_console
 from ..progress import RichProgressReporter
 
 
@@ -34,7 +35,7 @@ def download(
     concurrency: int | None = typer.Option(
         None, "--concurrency", "-c", help="Concurrent connections."
     ),
-    chunk_size: str = typer.Option("16M", "--chunk-size", help="Chunk size (e.g. 8M, 16M)."),
+    chunk_size: str = typer.Option("4M", "--chunk-size", help="Chunk size (e.g. 4M, 8M, 16M)."),
     resume: bool = typer.Option(
         True, "--resume/--no-resume", help="Resume partial download if present."
     ),
@@ -51,10 +52,13 @@ def download(
     ),
     max_wait: int = typer.Option(45, "--max-wait", help="Max cooldown seconds to wait per IP."),
     config_file: Path | None = typer.Option(None, "--config", help="Path to config.toml."),
-    verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Write debug logs to file."),
+    log_file: Path | None = typer.Option(None, "--log-file", help="Custom debug log file path."),
 ) -> None:
     """Download a file from Keep2Share."""
-    configure_logging(verbose)
+    log_path = setup_logging(verbose=verbose, log_file=log_file)
+    if log_path is not None:
+        console.print(f"[dim]Debug log: {log_path}[/dim]")
     cfg = load_config(config_file)
     try:
         parsed_chunk = parse_size(chunk_size)

@@ -14,7 +14,13 @@ from ..models import CaptchaChallenge
 
 
 class CaptchaPrompter(Protocol):
-    async def solve(self, image_bytes: bytes, challenge: CaptchaChallenge) -> str: ...
+    async def solve(
+        self,
+        image_bytes: bytes,
+        challenge: CaptchaChallenge,
+        *,
+        channel_label: str = "",
+    ) -> str: ...
 
 
 def _open_image_viewer(path: Path) -> None:
@@ -36,7 +42,13 @@ class TerminalCaptchaPrompter:
         self.open_viewer = open_viewer
         self.console = console or Console()
 
-    async def solve(self, image_bytes: bytes, challenge: CaptchaChallenge) -> str:
+    async def solve(
+        self,
+        image_bytes: bytes,
+        challenge: CaptchaChallenge,
+        *,
+        channel_label: str = "",
+    ) -> str:
         with tempfile.NamedTemporaryFile(
             prefix="k2s_captcha_",
             suffix=".png",
@@ -49,7 +61,9 @@ class TerminalCaptchaPrompter:
             self.console.print(f"[yellow]Captcha image saved to:[/yellow] {tmp_path}")
             if self.open_viewer:
                 _open_image_viewer(tmp_path)
-            answer = await asyncio.to_thread(input, "Enter captcha text: ")
+            prefix = f"[{channel_label}] " if channel_label else ""
+            prompt = f"{prefix}Enter captcha text (leave blank to skip): "
+            answer = await asyncio.to_thread(input, prompt)
             return answer.strip()
         finally:
             tmp_path.unlink(missing_ok=True)

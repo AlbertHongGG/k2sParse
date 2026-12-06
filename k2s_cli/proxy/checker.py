@@ -26,18 +26,68 @@ def prioritize_endpoints(endpoints: Sequence[ProxyEndpoint]) -> list[ProxyEndpoi
 
 
 class K2SProxyChecker:
-    """Checks whether candidate proxies can reach the K2S API v2 test endpoint."""
+    """Checks proxy connectivity and optional K2S download eligibility."""
 
     def __init__(
         self,
         *,
         domain: str = "k2s.cc",
         timeout_sec: float = 5.0,
+        probe_file_id: str | None = None,
         transport_factory: TransportFactory = None,
     ) -> None:
-        self.test_url = f"https://{domain}/api/v2/test"
+        self.base_url = f"https://{domain}/api/v2"
         self.timeout_sec = timeout_sec
+        self.probe_file_id = probe_file_id
         self.transport_factory = transport_factory
+
+    def _evaluate_response(
+        self,
+        endpoint: ProxyEndpoint,
+        resp: httpx.Response,
+        latency_ms: float,
+    ) -> HealthResult:
+        try:
+            data = resp.json()
+        except ValueError:
+            return HealthResult(
+                endpoint=endpoint,
+                ok=False,
+                error=f"Non-JSON HTTP {resp.status_code}",
+            )
+
+        if not isinstance(data, dict):
+            return HealthResult(
+                endpoint=endpoint,
+                ok=False,
+                error=f"Unexpected JSON type HTTP {resp.status_code}",
+            )
+
+        if self.probe_file_id is None:
+            if resp.status_code == 200 and data.get("status") == "success":
+                return HealthResult(endpoint=endpoint, ok=True, latency_ms=latency_ms)
+            return HealthResult(
+                endpoint=endpoint,
+                ok=False,
+                error=f"Unexpected HTTP {resp.status_code}",
+            )
+
+        # Download eligibility probe via /api/v2/getUrl
+        if resp.status_code == 200 and data.get("status") == "success":
+            return HealthResult(endpoint=endpoint, ok=True, latency_ms=latency_ms)
+
+        err_code = data.get("errorCode") or data.get("code")
+        if err_code in {30, 31}:
+            return HealthResult(endpoint=endpoint, ok=True, latency_ms=latency_ms)
+        if err_code == 42:
+            return HealthResult(endpoint=endpoint, ok=False, error="IP blocked (errorCode 42)")
+        if err_code == 41:
+            return HealthResult(endpoint=endpoint, ok=False, error="IP in cooldown (errorCode 41)")
+        return HealthResult(
+            endpoint=endpoint,
+            ok=False,
+            error=f"API error {err_code}: {data.get('message', '')}",
+        )
 
     async def check_one(self, endpoint: ProxyEndpoint) -> HealthResult:
         started = time.monotonic()
@@ -50,21 +100,17 @@ class K2SProxyChecker:
         elif endpoint.httpx_proxy is not None:
             kwargs["proxy"] = endpoint.httpx_proxy
 
+        url = f"{self.base_url}/getUrl" if self.probe_file_id else f"{self.base_url}/test"
+        payload = {"file_id": self.probe_file_id} if self.probe_file_id else {}
+
         try:
             async with httpx.AsyncClient(**kwargs) as client:  # type: ignore[arg-type]
-                resp = await client.post(self.test_url, json={})
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if data.get("status") == "success":
-                        latency = (time.monotonic() - started) * 1000.0
-                        return HealthResult(endpoint=endpoint, ok=True, latency_ms=latency)
-                return HealthResult(
-                    endpoint=endpoint,
-                    ok=False,
-                    error=f"Unexpected HTTP {resp.status_code}",
-                )
+                resp = await client.post(url, json=payload)
+                latency = (time.monotonic() - started) * 1000.0
+                return self._evaluate_response(endpoint, resp, latency)
         except Exception as exc:
-            return HealthResult(endpoint=endpoint, ok=False, error=str(exc))
+            detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            return HealthResult(endpoint=endpoint, ok=False, error=detail)
 
     async def check_many(
         self,

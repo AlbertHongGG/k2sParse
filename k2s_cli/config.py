@@ -27,12 +27,14 @@ class AppConfig:
     api_domain: str = "k2s.cc"
     access_token: str | None = None
     default_concurrency: int = 8
-    default_chunk_size: int = 16 * 1024 * 1024
+    default_chunk_size: int = 4 * 1024 * 1024
     proxy_cache_ttl_sec: int = 1800
     proxy_check_timeout_sec: float = 5.0
     proxy_check_concurrency: int = 50
     request_timeout_sec: float = 20.0
     stall_timeout_sec: float = 25.0
+    min_speed_bps: int = 15 * 1024
+    speed_grace_sec: float = 6.0
     user_agent: str = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"

@@ -6,8 +6,11 @@ from pathlib import Path
 import typer
 from rich.table import Table
 
+from ...api import extract_file_id
 from ...app import ProxyManager
 from ...config import load_config
+from ...errors import InvalidURLError
+from ...logging_setup import setup_logging
 from ...proxy import ProxyCache, list_sources, source_names
 from ..formatters import console, err_console
 from ..progress import make_proxy_check_progress
@@ -50,14 +53,31 @@ def proxy_check(
         "-n",
         help="Stop early once N healthy proxies are found (0 = check all).",
     ),
+    file_id: str | None = typer.Option(
+        None,
+        "--file-id",
+        help="Verify download eligibility for a K2S URL or file ID (filters errorCode 42).",
+    ),
     concurrency: int = typer.Option(50, "--concurrency", "-c", help="Max concurrent checks."),
     no_save: bool = typer.Option(False, "--no-save", help="Do not update local proxy cache."),
     config_file: Path | None = typer.Option(None, "--config", help="Path to config.toml."),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Write debug logs to file."),
+    log_file: Path | None = typer.Option(None, "--log-file", help="Custom debug log file path."),
 ) -> None:
-    """Fetch and validate proxies against k2s.cc/api/v2/test."""
+    """Fetch and validate proxies against k2s.cc/api/v2/test (or getUrl with --file-id)."""
+    log_path = setup_logging(verbose=verbose, log_file=log_file)
+    if log_path is not None:
+        console.print(f"[dim]Debug log: {log_path}[/dim]")
     cfg = load_config(config_file)
     manager = ProxyManager(cfg)
     limit = target_healthy if target_healthy > 0 else None
+    resolved_file_id: str | None = None
+    if file_id:
+        try:
+            resolved_file_id = extract_file_id(file_id)
+        except InvalidURLError as exc:
+            err_console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(2) from exc
 
     try:
         with make_proxy_check_progress(console) as progress:
@@ -78,6 +98,7 @@ def proxy_check(
                 results = asyncio.run(
                     manager.recheck_cached(
                         concurrency=concurrency,
+                        probe_file_id=resolved_file_id,
                         save_cache=not no_save,
                         on_status=_on_status,
                         on_progress=_on_progress,
@@ -89,6 +110,7 @@ def proxy_check(
                         sources=source,
                         concurrency=concurrency,
                         target_healthy=limit,
+                        probe_file_id=resolved_file_id,
                         save_cache=not no_save,
                         on_status=_on_status,
                         on_progress=_on_progress,
