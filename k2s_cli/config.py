@@ -26,7 +26,7 @@ def default_cache_dir() -> Path:
 class AppConfig:
     api_domain: str = "k2s.cc"
     access_token: str | None = None
-    default_concurrency: int = 8
+    default_concurrency: int = 16
     default_chunk_size: int = 4 * 1024 * 1024
     proxy_cache_ttl_sec: int = 1800
     proxy_check_timeout_sec: float = 5.0

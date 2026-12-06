@@ -224,8 +224,12 @@ class DownloadUrlResolver:
         proxy: ProxyEndpoint,
     ) -> list[str]:
         sem = asyncio.Semaphore(5)
+        urls: list[str] = []
+        seen: set[str] = set()
+        key_rejected = False
 
         async def _one() -> str | None:
+            nonlocal key_rejected
             async with sem:
                 try:
                     ticket = await client.get_url(
@@ -234,8 +238,20 @@ class DownloadUrlResolver:
                         proxy=proxy,
                     )
                     return ticket.url
-                except (InvalidFreeKeyError, Exception):
+                except InvalidFreeKeyError:
+                    key_rejected = True
+                    return None
+                except Exception:
                     return None
 
-        results = await asyncio.gather(*(_one() for _ in range(max(1, desired_count))))
-        return [u for u in results if u]
+        for _round in range(2):
+            missing = max(0, desired_count - len(urls))
+            if missing == 0 or key_rejected:
+                break
+            results = await asyncio.gather(*(_one() for _ in range(missing)))
+            for u in results:
+                if u and u not in seen:
+                    seen.add(u)
+                    urls.append(u)
+
+        return urls

@@ -10,7 +10,7 @@ import pytest
 from k2s_cli.errors import ChecksumMismatchError
 from k2s_cli.models import ProxyEndpoint
 from k2s_cli.proxy.pool import ProxyPool
-from k2s_cli.transfer import DownloadEngine, build_chunks, parse_size, verify_file
+from k2s_cli.transfer import DownloadEngine, UrlPool, build_chunks, parse_size, verify_file
 from k2s_cli.transfer.engine import _SpeedMonitor
 
 
@@ -83,7 +83,7 @@ async def test_chunked_download_subchunk_resume(tmp_path):
     out_file = tmp_path / "test.bin"
     result = await engine.download(
         file_id="f1",
-        urls=["https://dl.k2s.cc/file"],
+        urls=["https://dl.k2s.cc/u0", "https://dl.k2s.cc/u1", "https://dl.k2s.cc/u2"],
         target_path=out_file,
         proxy_pool=pool,
         concurrency=3,
@@ -152,7 +152,7 @@ async def test_slow_proxy_eviction_and_fast_takeover(tmp_path):
     out_file = tmp_path / "evict.bin"
     await engine.download(
         file_id="f_slow",
-        urls=["https://dl.k2s.cc/file"],
+        urls=["https://dl.k2s.cc/u0", "https://dl.k2s.cc/u1"],
         target_path=out_file,
         proxy_pool=pool,
         concurrency=2,
@@ -229,10 +229,61 @@ async def test_busy_proxies_do_not_consume_chunk_retries(tmp_path):
     out_file = tmp_path / "cap.bin"
     await engine.download(
         file_id="f_cap",
-        urls=["https://dl.k2s.cc/file"],
+        urls=["https://dl.k2s.cc/u0", "https://dl.k2s.cc/u1"],
         target_path=out_file,
         proxy_pool=pool,
         concurrency=8,
         chunk_size=250,
     )
     assert out_file.read_bytes() == payload
+
+
+async def test_url_pool_exclusive_lease_and_conflict_cooldown():
+    pool = UrlPool(["https://u0", "https://u1"])
+    async with pool.acquire() as l0, pool.acquire() as l1:
+        assert {l0.index, l1.index} == {0, 1}
+        l0.mark_conflict(cooldown_sec=30.0)
+
+    async with pool.acquire() as next_lease:
+        assert next_lease.index == 1
+
+
+async def test_http_409_does_not_penalize_proxy_or_consume_chunk_retries(tmp_path):
+    payload = b"409-RESILIENT-" * 50  # 700 bytes
+    p1 = ProxyEndpoint.parse("socks5://1.1.1.1:1080")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(len(payload)), "Accept-Ranges": "bytes"},
+            )
+        if request.url.path == "/u0":
+            return httpx.Response(409, text="Too many connections")
+        rng = request.headers.get("Range", "")
+        m = re.match(r"bytes=(\d+)-(\d+)", rng)
+        assert m is not None
+        start, end = int(m.group(1)), int(m.group(2))
+        return httpx.Response(
+            206,
+            content=payload[start : end + 1],
+            headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+        )
+
+    pool = ProxyPool([p1], include_direct=False, max_in_flight_per_proxy=2)
+    engine = DownloadEngine(
+        max_chunk_retries=1,
+        transport_factory=lambda _: httpx.MockTransport(handler),
+    )
+    out_file = tmp_path / "resilient.bin"
+    await engine.download(
+        file_id="f_409",
+        urls=["https://dl.k2s.cc/u0", "https://dl.k2s.cc/u1"],
+        target_path=out_file,
+        proxy_pool=pool,
+        concurrency=2,
+        chunk_size=350,
+    )
+    assert out_file.read_bytes() == payload
+    snap = pool.snapshot()[0]
+    assert snap["fail_count"] == 0

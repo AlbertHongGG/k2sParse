@@ -21,6 +21,7 @@ from ..proxy.pool import ProxyPool
 from .planner import build_chunks
 from .probe import RemoteProbe
 from .store import TransferStore
+from .url_pool import UrlPool, UrlPoolBusyError
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,10 @@ class _SingleStreamFallback(Exception):
 
 class _SlowProxyError(TransferError):
     """Raised when a proxy falls below min_speed_bps after the grace window."""
+
+
+class _UrlConflictError(Exception):
+    """Internal signal when CDN returns HTTP 409 (URL busy/conflict, not a proxy fault)."""
 
 
 class _SpeedMonitor:
@@ -309,16 +314,18 @@ class DownloadEngine:
         if not pending:
             return
 
+        url_pool = UrlPool(urls)
         pool_cap = proxy_pool.effective_capacity()
-        worker_count = min(max(1, concurrency), len(pending))
+        worker_count = min(max(1, concurrency), len(pending), len(url_pool))
         if pool_cap is not None:
             worker_count = min(worker_count, pool_cap)
 
         logger.debug(
-            "Starting chunked download: parts=%d, workers=%d (requested=%d, pool_cap=%s)",
+            "Starting chunked download: parts=%d, workers=%d (requested=%d, urls=%d, pool_cap=%s)",
             len(pending),
             worker_count,
             concurrency,
+            len(url_pool),
             pool_cap,
         )
 
@@ -329,28 +336,26 @@ class DownloadEngine:
         remaining_chunks = len(pending)
         last_activity_at = time.monotonic()
 
-        async def worker(worker_id: int) -> None:
+        async def worker() -> None:
             nonlocal remaining_chunks, last_activity_at
             while True:
                 work = await queue.get()
                 if work is None:
                     return
 
-                url_idx = worker_id % len(urls)
-                url = urls[url_idx]
                 try:
-                    done = await self._attempt_chunk(work, url, url_idx, store, proxy_pool)
+                    done = await self._attempt_chunk(work, url_pool, store, proxy_pool)
                     last_activity_at = time.monotonic()
                 except _SingleStreamFallback:
                     raise
-                except NoWorkingProxyError as exc:
+                except (NoWorkingProxyError, UrlPoolBusyError, _UrlConflictError) as exc:
                     if (time.monotonic() - last_activity_at) > self.busy_wait_abort_sec:
                         raise TransferError(
-                            f"Chunk {work.spec.index} aborted: no available proxies for "
-                            f"{int(self.busy_wait_abort_sec)}s"
+                            f"Chunk {work.spec.index} aborted: no available channel for "
+                            f"{int(self.busy_wait_abort_sec)}s ({type(exc).__name__})"
                         ) from exc
                     queue.put_nowait(work)
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(0.5)
                     continue
                 except Exception as exc:
                     work.failures += 1
@@ -378,7 +383,7 @@ class DownloadEngine:
                         for _ in range(worker_count):
                             queue.put_nowait(None)
 
-        tasks = [asyncio.create_task(worker(i)) for i in range(worker_count)]
+        tasks = [asyncio.create_task(worker()) for _ in range(worker_count)]
         try:
             await asyncio.gather(*tasks)
         except BaseException:
@@ -391,19 +396,18 @@ class DownloadEngine:
     async def _attempt_chunk(
         self,
         work: _ChunkWork,
-        url: str,
-        url_idx: int,
+        url_pool: UrlPool,
         store: TransferStore,
         proxy_pool: ProxyPool,
     ) -> bool:
-        async with proxy_pool.acquire() as lease:
+        async with url_pool.acquire() as url_lease, proxy_pool.acquire() as lease:
             chunk_idx = work.spec.index
             logger.debug(
                 "Chunk %d starting %s via %s (url_idx=%d)",
                 chunk_idx,
                 work.current_range_header,
                 lease.endpoint.label,
-                url_idx,
+                url_lease.index,
             )
             self.reporter.on_chunk_start(
                 chunk_idx,
@@ -422,20 +426,33 @@ class DownloadEngine:
                     self._build_client(lease.endpoint) as client,
                     client.stream(
                         "GET",
-                        url,
+                        url_lease.url,
                         headers={"Range": work.current_range_header},
                     ) as resp,
                 ):
                     logger.debug(
-                        "Chunk %d via %s -> HTTP %d (Content-Range=%s, Content-Length=%s)",
+                        "Chunk %d via %s (url_idx=%d) -> HTTP %d "
+                        "(Content-Range=%s, Content-Length=%s)",
                         chunk_idx,
                         lease.endpoint.label,
+                        url_lease.index,
                         resp.status_code,
                         resp.headers.get("Content-Range"),
                         resp.headers.get("Content-Length"),
                     )
                     if resp.status_code == 200:
                         raise _SingleStreamFallback()
+                    if resp.status_code == 409:
+                        body_preview = (await resp.aread()).decode("utf-8", "replace")[:120]
+                        logger.debug(
+                            "Chunk %d URL #%d HTTP 409 body: %r",
+                            chunk_idx,
+                            url_lease.index,
+                            body_preview,
+                        )
+                        url_lease.mark_conflict()
+                        lease.mark_success()
+                        raise _UrlConflictError(f"HTTP 409 on URL #{url_lease.index}")
                     if resp.status_code == 416:
                         raise RangeNotSupportedError("HTTP 416 Range Not Satisfiable")
                     if resp.status_code >= 400:
@@ -485,17 +502,22 @@ class DownloadEngine:
 
                 throughput_bps = monitor.average_bps()
                 logger.debug(
-                    "Chunk %d completed via %s in %.2fs (%.1f KB/s)",
+                    "Chunk %d completed via %s (url_idx=%d) in %.2fs (%.1f KB/s)",
                     chunk_idx,
                     lease.endpoint.label,
+                    url_lease.index,
                     monitor.elapsed(),
                     throughput_bps / 1024.0,
                 )
                 await store.mark_chunk_done(chunk_idx)
                 self.reporter.on_chunk_finish(chunk_idx, ok=True)
                 self.reporter.on_advance(0, chunks_done_delta=1)
+                url_lease.mark_success()
                 lease.mark_success(throughput_bps=throughput_bps)
                 return True
+            except _UrlConflictError:
+                self.reporter.on_chunk_finish(chunk_idx, ok=False)
+                raise
             except _SingleStreamFallback:
                 self.reporter.on_chunk_finish(chunk_idx, ok=False)
                 lease.mark_success()

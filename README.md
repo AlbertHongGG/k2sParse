@@ -65,7 +65,7 @@ uv run k2s download <URL_OR_FILE_ID> [參數]
 ### 連線與分塊設定
 | 參數 | 簡寫 | 預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
-| `--concurrency N` | `-c` | `8` | 併發下載連線數 |
+| `--concurrency N` | `-c` | `16` | 併發下載連線數 |
 | `--chunk-size SIZE` | — | `4M` | 單一分塊大小（如 `4M`、`8M`、`512KB`） |
 | `--max-wait SEC` | — | `45` | 單一 IP 冷卻等待上限（超過此秒數直接換下一個 Proxy） |
 
