@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from ..api import K2SClient, extract_file_id
@@ -78,7 +79,7 @@ class DownloadUseCase:
                 refresh=refresh_proxies,
                 include_direct=include_direct,
                 target_healthy=max(workers * 2, 20),
-                min_healthy=min(workers, 10),
+                min_healthy=max(4, math.ceil(workers * 0.75)),
                 probe_file_id=file_id,
                 on_status=reporter.on_status,
                 on_progress=on_check_progress,

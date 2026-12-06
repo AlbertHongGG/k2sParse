@@ -65,8 +65,31 @@ def test_registry_auto_discovery():
     names = source_names()
     assert "proxyscrape" in names
     assert "geonode" in names
+    assert "proxifly" in names
+    assert "monosans" in names
     with pytest.raises(ValueError):
         create_source("nonexistent")
+
+
+async def test_proxifly_and_monosans_sources():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "proxifly" in str(request.url):
+            if "socks5" in str(request.url):
+                return httpx.Response(200, text="socks5://10.0.0.1:1080\n")
+            return httpx.Response(200, text="http://10.0.0.2:8080\n")
+        if "monosans" in str(request.url):
+            if "socks5" in str(request.url):
+                return httpx.Response(200, text="10.0.0.3:1080\n")
+            return httpx.Response(200, text="10.0.0.4:3128\n")
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        pf = await create_source("proxifly").fetch(client)
+        ms = await create_source("monosans").fetch(client)
+
+    assert [e.uri for e in pf] == ["socks5://10.0.0.1:1080", "http://10.0.0.2:8080"]
+    assert [e.uri for e in ms] == ["socks5://10.0.0.3:1080", "http://10.0.0.4:3128"]
 
 
 async def test_k2s_proxy_checker():

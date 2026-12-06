@@ -229,4 +229,5 @@ class ProxyManager:
             endpoints,
             include_direct=include_direct,
             initial_latencies=latencies,
+            max_in_flight_per_proxy=self.config.max_in_flight_per_proxy,
         )

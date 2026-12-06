@@ -35,6 +35,7 @@ class AppConfig:
     stall_timeout_sec: float = 25.0
     min_speed_bps: int = 15 * 1024
     speed_grace_sec: float = 6.0
+    max_in_flight_per_proxy: int = 2
     user_agent: str = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -70,6 +71,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
             cfg.default_chunk_size = raw["default_chunk_size"]
         if isinstance(raw.get("proxy_cache_ttl_sec"), int):
             cfg.proxy_cache_ttl_sec = raw["proxy_cache_ttl_sec"]
+        if isinstance(raw.get("max_in_flight_per_proxy"), int):
+            cfg.max_in_flight_per_proxy = raw["max_in_flight_per_proxy"]
 
     env_token = os.environ.get("K2S_ACCESS_TOKEN")
     if env_token:

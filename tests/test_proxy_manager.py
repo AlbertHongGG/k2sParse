@@ -112,3 +112,19 @@ async def test_build_pool_auto_replenishes_below_min_healthy(tmp_path):
     assert len(pool) == 3
     reloaded = {e.endpoint.uri for e in manager.cache.load()}
     assert reloaded == {ep_cached.uri, ep_new1.uri, ep_new2.uri}
+
+
+async def test_build_pool_propagates_max_in_flight_per_proxy(tmp_path):
+    cfg = AppConfig(
+        cache_dir=tmp_path,
+        config_dir=tmp_path,
+        proxy_cache_ttl_sec=600,
+        max_in_flight_per_proxy=3,
+    )
+    ep = ProxyEndpoint.parse("socks5://1.1.1.1:1080")
+    manager = ProxyManager(cfg, checker=_FakeChecker({ep.uri}))
+    manager.cache.save([CachedProxyEntry(ep, 10.0)])
+
+    pool = await manager.build_pool(refresh=False, include_direct=False)
+    assert pool.max_in_flight_per_proxy == 3
+    assert pool.effective_capacity() == 3
