@@ -21,7 +21,12 @@ def download(
     proxy_source: list[str] = typer.Option(
         [],
         "--proxy-source",
-        help=f"Fetch fresh proxies from source ({', '.join(source_names())}).",
+        help=f"Online proxy source when cache is missing/refreshed ({', '.join(source_names())}).",
+    ),
+    refresh_proxies: bool = typer.Option(
+        False,
+        "--refresh-proxies",
+        help="Force re-fetching and checking online proxy sources instead of using cache.",
     ),
     no_direct: bool = typer.Option(
         False, "--no-direct", help="Disable direct connection fallback."
@@ -67,6 +72,7 @@ def download(
                     url,
                     output=output,
                     sources=proxy_source,
+                    refresh_proxies=refresh_proxies,
                     include_direct=not no_direct,
                     concurrency=concurrency,
                     chunk_size=parsed_chunk,
@@ -76,6 +82,7 @@ def download(
                     max_wait_sec=max_wait,
                     prompter=prompter,
                     reporter=reporter,
+                    on_check_progress=reporter.on_check_progress,
                 )
             )
         console.print(f"[green]Downloaded:[/green] {final_path}")

@@ -35,6 +35,7 @@ class DownloadUrlResolver:
             if ticket.url:
                 return [ticket.url]
 
+        reporter.on_status("Requesting captcha challenge...")
         challenge = await client.request_captcha()
         img_bytes = await client.fetch_captcha_image(challenge.captcha_url)
         answer = await prompter.solve(img_bytes, challenge)

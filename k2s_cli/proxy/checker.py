@@ -6,9 +6,23 @@ from collections.abc import Callable, Sequence
 
 import httpx
 
-from ..models import HealthResult, ProxyEndpoint
+from ..models import HealthResult, ProxyEndpoint, ProxyScheme
+from .base import CheckProgressCallback
 
 TransportFactory = Callable[[ProxyEndpoint], httpx.AsyncBaseTransport] | None
+
+_SCHEME_PRIORITY: dict[ProxyScheme, int] = {
+    ProxyScheme.SOCKS5: 0,
+    ProxyScheme.SOCKS5H: 0,
+    ProxyScheme.HTTPS: 1,
+    ProxyScheme.HTTP: 2,
+    ProxyScheme.DIRECT: 3,
+}
+
+
+def prioritize_endpoints(endpoints: Sequence[ProxyEndpoint]) -> list[ProxyEndpoint]:
+    """Order endpoints so higher-yield schemes (SOCKS5) are checked before HTTP."""
+    return sorted(endpoints, key=lambda ep: _SCHEME_PRIORITY.get(ep.scheme, 99))
 
 
 class K2SProxyChecker:
@@ -57,11 +71,41 @@ class K2SProxyChecker:
         endpoints: Sequence[ProxyEndpoint],
         *,
         concurrency: int = 50,
+        target_healthy: int | None = None,
+        on_progress: CheckProgressCallback | None = None,
     ) -> list[HealthResult]:
+        if not endpoints:
+            return []
+
+        ordered = prioritize_endpoints(endpoints)
+        total = len(ordered)
         sem = asyncio.Semaphore(max(1, concurrency))
 
         async def _run(ep: ProxyEndpoint) -> HealthResult:
             async with sem:
                 return await self.check_one(ep)
 
-        return await asyncio.gather(*(_run(ep) for ep in endpoints))
+        tasks = [asyncio.create_task(_run(ep)) for ep in ordered]
+        results: list[HealthResult] = []
+        checked = 0
+        healthy = 0
+
+        try:
+            for fut in asyncio.as_completed(tasks):
+                res = await fut
+                results.append(res)
+                checked += 1
+                if res.ok:
+                    healthy += 1
+                if on_progress is not None:
+                    on_progress(checked, total, healthy)
+                if target_healthy is not None and target_healthy > 0 and healthy >= target_healthy:
+                    break
+        finally:
+            pending = [t for t in tasks if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        return results

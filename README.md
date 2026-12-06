@@ -72,7 +72,8 @@ uv run k2s download <URL_OR_FILE_ID> [參數]
 ### Proxy 與驗證碼設定
 | 參數 | 簡寫 | 預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
-| `--proxy-source NAME` | — | 無（使用快取 + 直連） | 下載前即時抓取並測活指定線上來源（可重複帶入） |
+| `--proxy-source NAME` | — | 無（優先用快取 + 直連） | 快取不足或搭配 `--refresh-proxies` 時抓取的線上來源（可重複帶入） |
+| `--refresh-proxies` | — | `False` | 略過現有快取，強制重抓並測活線上 Proxy（湊滿可用數即停） |
 | `--no-direct` | — | `False` | 停用本機直連備援，強制只走 Proxy |
 | `--open-captcha / --no-open-captcha` | — | `--open-captcha` | 取得圖形驗證碼時是否自動開啟圖片檢視器（純終端請加 `--no-open-captcha`） |
 
@@ -84,11 +85,14 @@ uv run k2s download <URL_OR_FILE_ID> [參數]
 
 **範例：**
 ```powershell
-# 使用快取內的可用 Proxy 與本機直連下載
-uv run k2s download "https://k2s.cc/file/3157e50285e33/test.rar"
+# 建議流程 1：先預先建好可用 Proxy 池（湊滿 25 個即停止）
+uv run k2s proxy check -s proxyscrape -s geonode -n 25
 
-# 下載前即時向 proxyscrape 與 geonode 更新代理並強制只走 Proxy
-uv run k2s download 3157e50285e33 --proxy-source proxyscrape --proxy-source geonode --no-direct -c 8
+# 建議流程 2：直接秒開下載（自動吃快取池，不需等待測活）
+uv run k2s download "https://k2s.cc/file/3157e50285e33/test.rar" --no-direct -c 8
+
+# 若要強制重抓最新 Proxy 再下載
+uv run k2s download 3157e50285e33 --proxy-source proxyscrape --refresh-proxies --no-direct -c 8
 ```
 
 ---
@@ -108,6 +112,8 @@ uv run k2s proxy check [參數]
 | 參數 | 簡寫 | 預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
 | `--source NAME` | `-s` | `proxyscrape` | 指定 Proxy 來源名稱（可重複帶入多個） |
+| `--cached` | — | `False` | 僅快速覆驗本機快取內的節點並剔除失效者（不重抓線上清單） |
+| `--target-healthy N` | `-n` | `0`（全測） | 測到 `N` 個可用節點即提前結束 |
 | `--concurrency N` | `-c` | `50` | 測活併發數 |
 | `--no-save` | — | `False` | 僅顯示結果，不寫入本機快取 |
 | `--config PATH` | — | 系統預設 | 指定自訂 `config.toml` 路徑 |

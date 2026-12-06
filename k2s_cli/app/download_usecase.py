@@ -8,6 +8,7 @@ from ..captcha import CaptchaPrompter
 from ..config import AppConfig
 from ..errors import FileNotAvailableError, PremiumOnlyError
 from ..models import FileInfo
+from ..proxy import CheckProgressCallback
 from ..transfer import DownloadEngine, ProgressReporter, resolve_output_path, verify_file
 from .proxy_manager import ProxyManager
 from .url_resolver import DownloadUrlResolver
@@ -44,6 +45,7 @@ class DownloadUseCase:
         *,
         output: Path | None = None,
         sources: list[str] | None = None,
+        refresh_proxies: bool = False,
         include_direct: bool = True,
         concurrency: int | None = None,
         chunk_size: int | None = None,
@@ -53,9 +55,11 @@ class DownloadUseCase:
         max_wait_sec: int = 45,
         prompter: CaptchaPrompter,
         reporter: ProgressReporter,
+        on_check_progress: CheckProgressCallback | None = None,
     ) -> Path:
         file_id = extract_file_id(url_or_id)
         async with build_k2s_client(self.config) as client:
+            reporter.on_status(f"Fetching file metadata for {file_id}...")
             infos = await client.get_files_info([file_id], extended_info=True)
             if not infos:
                 raise FileNotAvailableError("File not found", error_code=42)
@@ -68,11 +72,15 @@ class DownloadUseCase:
                     error_code=43,
                 )
 
+            workers = concurrency or self.config.default_concurrency
             pool = await self.proxy_manager.build_pool(
                 sources=sources,
+                refresh=refresh_proxies,
                 include_direct=include_direct,
+                target_healthy=max(workers * 3, 15),
+                on_status=reporter.on_status,
+                on_progress=on_check_progress,
             )
-            workers = concurrency or self.config.default_concurrency
             resolver = DownloadUrlResolver(max_wait_sec=max_wait_sec)
             urls = await resolver.resolve(
                 client,

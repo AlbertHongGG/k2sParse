@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import ClassVar, Protocol
 
 import httpx
@@ -57,6 +57,9 @@ class BaseProxySource(ABC):
         return result
 
 
+CheckProgressCallback = Callable[[int, int, int], None]
+
+
 class ProxyChecker(Protocol):
     """Health checker that validates proxy endpoints against a target."""
 
@@ -65,4 +68,6 @@ class ProxyChecker(Protocol):
         endpoints: Sequence[ProxyEndpoint],
         *,
         concurrency: int = 50,
+        target_healthy: int | None = None,
+        on_progress: CheckProgressCallback | None = None,
     ) -> list[HealthResult]: ...

@@ -10,6 +10,7 @@ from ...app import ProxyManager
 from ...config import load_config
 from ...proxy import ProxyCache, list_sources, source_names
 from ..formatters import console, err_console
+from ..progress import make_proxy_check_progress
 
 proxy_app = typer.Typer(help="Manage and validate online proxy sources.", no_args_is_help=True)
 
@@ -38,6 +39,17 @@ def proxy_check(
         "-s",
         help=f"Proxy source name ({', '.join(source_names())}).",
     ),
+    cached: bool = typer.Option(
+        False,
+        "--cached",
+        help="Quickly recheck only cached proxies without fetching online sources.",
+    ),
+    target_healthy: int = typer.Option(
+        0,
+        "--target-healthy",
+        "-n",
+        help="Stop early once N healthy proxies are found (0 = check all).",
+    ),
     concurrency: int = typer.Option(50, "--concurrency", "-c", help="Max concurrent checks."),
     no_save: bool = typer.Option(False, "--no-save", help="Do not update local proxy cache."),
     config_file: Path | None = typer.Option(None, "--config", help="Path to config.toml."),
@@ -45,15 +57,43 @@ def proxy_check(
     """Fetch and validate proxies against k2s.cc/api/v2/test."""
     cfg = load_config(config_file)
     manager = ProxyManager(cfg)
+    limit = target_healthy if target_healthy > 0 else None
+
     try:
-        with console.status("Fetching and checking proxies..."):
-            results = asyncio.run(
-                manager.refresh(
-                    sources=source,
-                    concurrency=concurrency,
-                    save_cache=not no_save,
+        with make_proxy_check_progress(console) as progress:
+            task_id = progress.add_task("Preparing...", total=None)
+
+            def _on_status(msg: str) -> None:
+                progress.console.print(f"[dim]{msg}[/dim]")
+
+            def _on_progress(checked: int, total: int, healthy: int) -> None:
+                progress.update(
+                    task_id,
+                    description=f"Checking proxies (healthy: {healthy})",
+                    total=total,
+                    completed=checked,
                 )
-            )
+
+            if cached:
+                results = asyncio.run(
+                    manager.recheck_cached(
+                        concurrency=concurrency,
+                        save_cache=not no_save,
+                        on_status=_on_status,
+                        on_progress=_on_progress,
+                    )
+                )
+            else:
+                results = asyncio.run(
+                    manager.refresh(
+                        sources=source,
+                        concurrency=concurrency,
+                        target_healthy=limit,
+                        save_cache=not no_save,
+                        on_status=_on_status,
+                        on_progress=_on_progress,
+                    )
+                )
     except ValueError as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(2) from exc

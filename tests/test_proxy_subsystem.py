@@ -82,9 +82,48 @@ async def test_k2s_proxy_checker():
         return httpx.MockTransport(handler)
 
     checker = K2SProxyChecker(transport_factory=factory)
-    results = await checker.check_many([good, bad], concurrency=2)
-    assert results[0].ok is True and results[0].latency_ms is not None
-    assert results[1].ok is False
+    progress_events: list[tuple[int, int, int]] = []
+    results = await checker.check_many(
+        [good, bad],
+        concurrency=2,
+        on_progress=lambda c, t, h: progress_events.append((c, t, h)),
+    )
+    by_uri = {r.endpoint.uri: r for r in results}
+    assert by_uri[good.uri].ok is True and by_uri[good.uri].latency_ms is not None
+    assert by_uri[bad.uri].ok is False
+    assert len(progress_events) == 2
+    assert progress_events[-1][0] == 2
+
+
+async def test_k2s_proxy_checker_early_stop_and_socks5_priority():
+    import asyncio
+
+    s1 = ProxyEndpoint.parse("socks5://1.1.1.1:1080")
+    s2 = ProxyEndpoint.parse("socks5://1.1.1.2:1080")
+    h1 = ProxyEndpoint.parse("http://2.2.2.1:8080")
+    h2 = ProxyEndpoint.parse("http://2.2.2.2:8080")
+
+    checked_order: list[str] = []
+
+    def factory(ep: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            checked_order.append(ep.uri)
+            if ep.scheme.value == "http":
+                await asyncio.sleep(5.0)
+            return httpx.Response(200, json={"status": "success"})
+
+        return httpx.MockTransport(handler)
+
+    checker = K2SProxyChecker(transport_factory=factory)
+    results = await checker.check_many(
+        [h1, h2, s1, s2],
+        concurrency=2,
+        target_healthy=2,
+    )
+    assert len(results) == 2
+    assert all(r.ok for r in results)
+    assert all(r.endpoint.scheme.value == "socks5" for r in results)
+    assert checked_order[:2] == [s1.uri, s2.uri]
 
 
 def test_proxy_cache_roundtrip_and_ttl(tmp_path):
