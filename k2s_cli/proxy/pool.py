@@ -150,6 +150,12 @@ class ProxyPool:
         now = time.monotonic()
         return sum(1 for s in self._slots if s.is_available(now))
 
+    def effective_capacity(self) -> int | None:
+        """Return max concurrent proxy slots, or None if unbounded (e.g. DIRECT present)."""
+        if self.max_in_flight_per_proxy <= 0 or any(s.endpoint.is_direct for s in self._slots):
+            return None
+        return max(1, len(self._slots) * self.max_in_flight_per_proxy)
+
     def snapshot(self) -> list[dict[str, object]]:
         now = time.monotonic()
         return [

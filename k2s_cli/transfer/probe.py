@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -44,24 +45,29 @@ class RemoteProbe:
         return httpx.AsyncClient(**kwargs)  # type: ignore[arg-type]
 
     async def inspect(self, url: str, proxy: ProxyEndpoint) -> ProbeResult:
-        async with self._build_client(proxy) as client:
-            head_resp = await client.head(url)
-            if head_resp.status_code < 400:
-                cl = head_resp.headers.get("Content-Length")
-                accept = head_resp.headers.get("Accept-Ranges", "").lower() == "bytes"
+        hard_timeout = self.timeout_sec + min(2.0, self.timeout_sec)
+
+        async def _run() -> ProbeResult:
+            async with self._build_client(proxy) as client:
+                head_resp = await client.head(url)
+                if head_resp.status_code < 400:
+                    cl = head_resp.headers.get("Content-Length")
+                    accept = head_resp.headers.get("Accept-Ranges", "").lower() == "bytes"
+                    if cl is not None and cl.isdigit():
+                        return ProbeResult(total_size=int(cl), accept_ranges=accept)
+
+                probe_resp = await client.get(url, headers={"Range": "bytes=0-0"})
+                if probe_resp.status_code == 206:
+                    content_range = probe_resp.headers.get("Content-Range", "")
+                    if "/" in content_range:
+                        total_str = content_range.rsplit("/", 1)[-1]
+                        if total_str.isdigit():
+                            return ProbeResult(total_size=int(total_str), accept_ranges=True)
+
+                cl = probe_resp.headers.get("Content-Length")
                 if cl is not None and cl.isdigit():
-                    return ProbeResult(total_size=int(cl), accept_ranges=accept)
+                    return ProbeResult(total_size=int(cl), accept_ranges=False)
 
-            probe_resp = await client.get(url, headers={"Range": "bytes=0-0"})
-            if probe_resp.status_code == 206:
-                content_range = probe_resp.headers.get("Content-Range", "")
-                if "/" in content_range:
-                    total_str = content_range.rsplit("/", 1)[-1]
-                    if total_str.isdigit():
-                        return ProbeResult(total_size=int(total_str), accept_ranges=True)
+            raise TransferError("Unable to determine remote file size.")
 
-            cl = probe_resp.headers.get("Content-Length")
-            if cl is not None and cl.isdigit():
-                return ProbeResult(total_size=int(cl), accept_ranges=False)
-
-        raise TransferError("Unable to determine remote file size.")
+        return await asyncio.wait_for(_run(), timeout=hard_timeout)

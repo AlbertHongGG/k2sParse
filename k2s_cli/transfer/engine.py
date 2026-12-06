@@ -10,7 +10,12 @@ from typing import Protocol
 
 import httpx
 
-from ..errors import DownloadCancelledError, RangeNotSupportedError, TransferError
+from ..errors import (
+    DownloadCancelledError,
+    NoWorkingProxyError,
+    RangeNotSupportedError,
+    TransferError,
+)
 from ..models import ChunkSpec, ProxyEndpoint
 from ..proxy.pool import ProxyPool
 from .planner import build_chunks
@@ -87,6 +92,51 @@ class _SlowProxyError(TransferError):
     """Raised when a proxy falls below min_speed_bps after the grace window."""
 
 
+class _SpeedMonitor:
+    """Tracks real received bytes independent of disk write buffering."""
+
+    def __init__(self, *, min_speed_bps: int, grace_sec: float) -> None:
+        self.min_speed_bps = min_speed_bps
+        self.grace_sec = grace_sec
+        self._started: float = 0.0
+        self._last_sample: float = 0.0
+        self._bytes: int = 0
+
+    def start(self) -> None:
+        now = time.monotonic()
+        self._started = now
+        self._last_sample = now
+
+    def record(self, n_bytes: int) -> None:
+        self._bytes += n_bytes
+
+    @property
+    def total_bytes(self) -> int:
+        return self._bytes
+
+    def elapsed(self) -> float:
+        if self._started <= 0.0:
+            return 0.0
+        return max(0.001, time.monotonic() - self._started)
+
+    def average_bps(self) -> float:
+        return self._bytes / self.elapsed()
+
+    def sample_if_due(self, interval_sec: float = 2.0) -> float | None:
+        now = time.monotonic()
+        if self._started <= 0.0 or (now - self._last_sample) < interval_sec:
+            return None
+        self._last_sample = now
+        return self.average_bps()
+
+    def is_too_slow(self) -> bool:
+        return (
+            self.min_speed_bps > 0
+            and self.elapsed() >= self.grace_sec
+            and self.average_bps() < self.min_speed_bps
+        )
+
+
 @dataclass(slots=True)
 class _ChunkWork:
     spec: ChunkSpec
@@ -114,6 +164,7 @@ class DownloadEngine:
         min_speed_bps: int = 15 * 1024,
         speed_grace_sec: float = 6.0,
         max_chunk_retries: int = 20,
+        busy_wait_abort_sec: float = 180.0,
         reporter: ProgressReporter | None = None,
         transport_factory: TransportFactory = None,
     ) -> None:
@@ -123,6 +174,7 @@ class DownloadEngine:
         self.min_speed_bps = min_speed_bps
         self.speed_grace_sec = speed_grace_sec
         self.max_chunk_retries = max_chunk_retries
+        self.busy_wait_abort_sec = busy_wait_abort_sec
         self.reporter = reporter or NullProgressReporter()
         self.transport_factory = transport_factory
         self._probe = RemoteProbe(
@@ -257,26 +309,49 @@ class DownloadEngine:
         if not pending:
             return
 
+        pool_cap = proxy_pool.effective_capacity()
         worker_count = min(max(1, concurrency), len(pending))
+        if pool_cap is not None:
+            worker_count = min(worker_count, pool_cap)
+
+        logger.debug(
+            "Starting chunked download: parts=%d, workers=%d (requested=%d, pool_cap=%s)",
+            len(pending),
+            worker_count,
+            concurrency,
+            pool_cap,
+        )
+
         queue: asyncio.Queue[_ChunkWork | None] = asyncio.Queue()
         for work in pending:
             queue.put_nowait(work)
 
         remaining_chunks = len(pending)
+        last_activity_at = time.monotonic()
 
         async def worker(worker_id: int) -> None:
-            nonlocal remaining_chunks
+            nonlocal remaining_chunks, last_activity_at
             while True:
                 work = await queue.get()
                 if work is None:
                     return
 
-                url = urls[worker_id % len(urls)]
                 url_idx = worker_id % len(urls)
+                url = urls[url_idx]
                 try:
                     done = await self._attempt_chunk(work, url, url_idx, store, proxy_pool)
+                    last_activity_at = time.monotonic()
                 except _SingleStreamFallback:
                     raise
+                except NoWorkingProxyError as exc:
+                    if (time.monotonic() - last_activity_at) > self.busy_wait_abort_sec:
+                        raise TransferError(
+                            f"Chunk {work.spec.index} aborted: no available proxies for "
+                            f"{int(self.busy_wait_abort_sec)}s"
+                        ) from exc
+                    queue.put_nowait(work)
+                    await asyncio.sleep(1.0)
+                    continue
                 except Exception as exc:
                     work.failures += 1
                     detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
@@ -322,8 +397,6 @@ class DownloadEngine:
         proxy_pool: ProxyPool,
     ) -> bool:
         async with proxy_pool.acquire() as lease:
-            started = time.monotonic()
-            bytes_this_attempt = 0
             chunk_idx = work.spec.index
             logger.debug(
                 "Chunk %d starting %s via %s (url_idx=%d)",
@@ -337,6 +410,11 @@ class DownloadEngine:
                 work.spec.size,
                 lease.endpoint.label,
                 resumed_bytes=work.written,
+            )
+
+            monitor = _SpeedMonitor(
+                min_speed_bps=self.min_speed_bps,
+                grace_sec=self.speed_grace_sec,
             )
 
             try:
@@ -363,48 +441,40 @@ class DownloadEngine:
                     if resp.status_code >= 400:
                         raise TransferError(f"HTTP {resp.status_code} for chunk {chunk_idx}")
 
+                    monitor.start()
                     buf = bytearray()
-                    last_speed_check = started
 
                     try:
                         async for piece in resp.aiter_bytes():
+                            monitor.record(len(piece))
                             buf.extend(piece)
                             if len(buf) >= 256 * 1024:
                                 data = bytes(buf)
                                 await store.write_at(work.spec.start + work.written, data)
                                 work.written += len(data)
-                                bytes_this_attempt += len(data)
                                 self.reporter.on_advance(len(data))
                                 self.reporter.on_chunk_advance(chunk_idx, len(data))
                                 buf.clear()
 
-                            now = time.monotonic()
-                            if now - last_speed_check >= 2.0:
-                                last_speed_check = now
-                                elapsed = now - started
-                                speed_bps = bytes_this_attempt / elapsed
+                            sampled_bps = monitor.sample_if_due(2.0)
+                            if sampled_bps is not None:
                                 logger.debug(
                                     "Chunk %d via %s progress=%d/%d (%.1f KB/s)",
                                     chunk_idx,
                                     lease.endpoint.label,
                                     work.written + len(buf),
                                     work.spec.size,
-                                    speed_bps / 1024.0,
+                                    sampled_bps / 1024.0,
                                 )
-                                if (
-                                    self.min_speed_bps > 0
-                                    and elapsed >= self.speed_grace_sec
-                                    and speed_bps < self.min_speed_bps
-                                ):
+                                if monitor.is_too_slow():
                                     raise _SlowProxyError(
-                                        f"Proxy too slow ({speed_bps / 1024.0:.1f} KB/s)"
+                                        f"Proxy too slow ({sampled_bps / 1024.0:.1f} KB/s)"
                                     )
                     finally:
                         if buf:
                             data = bytes(buf)
                             await store.write_at(work.spec.start + work.written, data)
                             work.written += len(data)
-                            bytes_this_attempt += len(data)
                             self.reporter.on_advance(len(data))
                             self.reporter.on_chunk_advance(chunk_idx, len(data))
 
@@ -413,13 +483,12 @@ class DownloadEngine:
                         f"Chunk {chunk_idx} incomplete: got {work.written}/{work.spec.size} bytes"
                     )
 
-                elapsed = max(0.001, time.monotonic() - started)
-                throughput_bps = bytes_this_attempt / elapsed
+                throughput_bps = monitor.average_bps()
                 logger.debug(
                     "Chunk %d completed via %s in %.2fs (%.1f KB/s)",
                     chunk_idx,
                     lease.endpoint.label,
-                    elapsed,
+                    monitor.elapsed(),
                     throughput_bps / 1024.0,
                 )
                 await store.mark_chunk_done(chunk_idx)

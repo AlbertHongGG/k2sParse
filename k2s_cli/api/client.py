@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -87,7 +88,11 @@ class K2SClient:
     ) -> dict[str, Any]:
         client = self._get_client(proxy)
         started = time.monotonic()
-        resp = await client.post(f"{self.base_url}/{endpoint}", json=payload)
+        hard_timeout = self.timeout_sec + min(2.0, self.timeout_sec)
+        resp = await asyncio.wait_for(
+            client.post(f"{self.base_url}/{endpoint}", json=payload),
+            timeout=hard_timeout,
+        )
         elapsed_ms = (time.monotonic() - started) * 1000.0
 
         try:
@@ -191,7 +196,8 @@ class K2SClient:
         proxy: ProxyEndpoint = DIRECT,
     ) -> bytes:
         client = self._get_client(proxy)
-        resp = await client.get(captcha_url)
+        hard_timeout = self.timeout_sec + min(2.0, self.timeout_sec)
+        resp = await asyncio.wait_for(client.get(captcha_url), timeout=hard_timeout)
         resp.raise_for_status()
         return resp.content
 

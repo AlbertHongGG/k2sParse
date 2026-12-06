@@ -78,6 +78,7 @@ class DownloadUseCase:
                 refresh=refresh_proxies,
                 include_direct=include_direct,
                 target_healthy=max(workers * 3, 15),
+                min_healthy=min(workers, 6),
                 probe_file_id=file_id,
                 on_status=reporter.on_status,
                 on_progress=on_check_progress,

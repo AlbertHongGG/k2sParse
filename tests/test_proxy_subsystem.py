@@ -248,3 +248,21 @@ async def test_proxy_pool_enforces_max_in_flight_per_proxy():
 
     await asyncio.gather(hold(), waiter())
     assert order == ["acquired_1", "releasing_1", "acquired_2"]
+
+
+async def test_k2s_proxy_checker_hard_timeout_on_hung_socket():
+    import asyncio
+
+    hung_ep = ProxyEndpoint.parse("socks5://9.9.9.9:1080")
+
+    def factory(ep: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(10.0)
+            return httpx.Response(200)
+
+        return httpx.MockTransport(handler)
+
+    checker = K2SProxyChecker(timeout_sec=0.1, transport_factory=factory)
+    res = await checker.check_one(hung_ep)
+    assert res.ok is False
+    assert res.error == "HardTimeout"

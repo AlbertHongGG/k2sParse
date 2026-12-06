@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable, Sequence
 
@@ -8,6 +9,8 @@ import httpx
 
 from ..models import HealthResult, ProxyEndpoint, ProxyScheme
 from .base import CheckProgressCallback
+
+logger = logging.getLogger(__name__)
 
 TransportFactory = Callable[[ProxyEndpoint], httpx.AsyncBaseTransport] | None
 
@@ -72,7 +75,6 @@ class K2SProxyChecker:
                 error=f"Unexpected HTTP {resp.status_code}",
             )
 
-        # Download eligibility probe via /api/v2/getUrl
         if resp.status_code == 200 and data.get("status") == "success":
             return HealthResult(endpoint=endpoint, ok=True, latency_ms=latency_ms)
 
@@ -102,15 +104,30 @@ class K2SProxyChecker:
 
         url = f"{self.base_url}/getUrl" if self.probe_file_id else f"{self.base_url}/test"
         payload = {"file_id": self.probe_file_id} if self.probe_file_id else {}
+        hard_timeout = self.timeout_sec + min(1.5, self.timeout_sec)
 
-        try:
+        async def _probe() -> HealthResult:
             async with httpx.AsyncClient(**kwargs) as client:  # type: ignore[arg-type]
                 resp = await client.post(url, json=payload)
                 latency = (time.monotonic() - started) * 1000.0
                 return self._evaluate_response(endpoint, resp, latency)
+
+        try:
+            result = await asyncio.wait_for(_probe(), timeout=hard_timeout)
+        except TimeoutError:
+            result = HealthResult(endpoint=endpoint, ok=False, error="HardTimeout")
         except Exception as exc:
             detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            return HealthResult(endpoint=endpoint, ok=False, error=detail)
+            result = HealthResult(endpoint=endpoint, ok=False, error=detail)
+
+        logger.debug(
+            "Check %s -> ok=%s err=%s (%.0fms)",
+            endpoint.label,
+            result.ok,
+            result.error,
+            (time.monotonic() - started) * 1000.0,
+        )
+        return result
 
     async def check_many(
         self,

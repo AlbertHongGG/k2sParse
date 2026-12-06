@@ -77,3 +77,38 @@ async def test_build_pool_rechecks_expired_cache_before_fetching_sources(tmp_pat
     # Cache was pruned to only the healthy proxy
     reloaded = manager.cache.load()
     assert [e.endpoint.uri for e in reloaded] == [ep_ok.uri]
+
+
+async def test_build_pool_auto_replenishes_below_min_healthy(tmp_path):
+    import httpx
+
+    cfg = AppConfig(cache_dir=tmp_path, config_dir=tmp_path, proxy_cache_ttl_sec=600)
+    ep_cached = ProxyEndpoint.parse("socks5://1.1.1.1:1080")
+    ep_new1 = ProxyEndpoint.parse("socks5://2.2.2.2:1080")
+    ep_new2 = ProxyEndpoint.parse("socks5://3.3.3.3:1080")
+
+    checker = _FakeChecker({ep_cached.uri, ep_new1.uri, ep_new2.uri})
+    manager = ProxyManager(cfg, checker=checker)
+    manager.cache.save([CachedProxyEntry(ep_cached, 10.0)])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "proxyscrape" in request.url.host:
+            if request.url.params.get("protocol") == "socks5":
+                return httpx.Response(200, text=f"{ep_new1.uri}\n{ep_new2.uri}\n")
+            return httpx.Response(200, text="")
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        pool = await manager.build_pool(
+            sources=["proxyscrape"],
+            refresh=False,
+            include_direct=False,
+            min_healthy=3,
+            target_healthy=3,
+            probe_file_id="3157e50285e33",
+            http_client=http,
+        )
+
+    assert len(pool) == 3
+    reloaded = {e.endpoint.uri for e in manager.cache.load()}
+    assert reloaded == {ep_cached.uri, ep_new1.uri, ep_new2.uri}

@@ -11,6 +11,7 @@ from k2s_cli.errors import ChecksumMismatchError
 from k2s_cli.models import ProxyEndpoint
 from k2s_cli.proxy.pool import ProxyPool
 from k2s_cli.transfer import DownloadEngine, build_chunks, parse_size, verify_file
+from k2s_cli.transfer.engine import _SpeedMonitor
 
 
 def test_parse_size():
@@ -59,7 +60,6 @@ async def test_chunked_download_subchunk_resume(tmp_path):
         assert m is not None
         start, end = int(m.group(1)), int(m.group(2))
         if start == 600:
-            # Drop after yielding 150 bytes; next attempt must resume from 750!
             return httpx.Response(
                 206,
                 stream=_PartialStream(payload[start : end + 1]),
@@ -186,5 +186,53 @@ async def test_single_stream_fallback_when_range_ignored(tmp_path):
         proxy_pool=pool,
         concurrency=4,
         chunk_size=128,
+    )
+    assert out_file.read_bytes() == payload
+
+
+async def test_speed_monitor_counts_sub_buffer_bytes():
+    monitor = _SpeedMonitor(min_speed_bps=15 * 1024, grace_sec=0.05)
+    monitor.start()
+    monitor.record(150 * 1024)
+    await asyncio.sleep(0.06)
+    assert monitor.total_bytes == 150 * 1024
+    assert monitor.average_bps() > 100 * 1024
+    assert monitor.is_too_slow() is False
+
+
+async def test_busy_proxies_do_not_consume_chunk_retries(tmp_path):
+    payload = b"ABCD" * 250
+    p1 = ProxyEndpoint.parse("socks5://1.1.1.1:1080")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(len(payload)), "Accept-Ranges": "bytes"},
+            )
+        rng = request.headers.get("Range", "")
+        m = re.match(r"bytes=(\d+)-(\d+)", rng)
+        assert m is not None
+        start, end = int(m.group(1)), int(m.group(2))
+        return httpx.Response(
+            206,
+            content=payload[start : end + 1],
+            headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+        )
+
+    pool = ProxyPool([p1], include_direct=False, max_in_flight_per_proxy=1)
+    assert pool.effective_capacity() == 1
+    engine = DownloadEngine(
+        max_chunk_retries=1,
+        transport_factory=lambda _: httpx.MockTransport(handler),
+    )
+    out_file = tmp_path / "cap.bin"
+    await engine.download(
+        file_id="f_cap",
+        urls=["https://dl.k2s.cc/file"],
+        target_path=out_file,
+        proxy_pool=pool,
+        concurrency=8,
+        chunk_size=250,
     )
     assert out_file.read_bytes() == payload

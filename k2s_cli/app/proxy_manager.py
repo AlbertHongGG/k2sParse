@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 
 import httpx
@@ -14,7 +15,10 @@ from ..proxy import (
     ProxyChecker,
     ProxyPool,
     create_source,
+    source_names,
 )
+
+logger = logging.getLogger(__name__)
 
 StatusCallback = Callable[[str], None]
 
@@ -25,7 +29,7 @@ def _emit(cb: StatusCallback | None, message: str) -> None:
 
 
 class ProxyManager:
-    """Coordinates cache-first proxy loading, online sources, and eligibility checking."""
+    """Coordinates cache-first proxy loading, online auto-replenish, and health checking."""
 
     def __init__(
         self,
@@ -46,14 +50,25 @@ class ProxyManager:
             probe_file_id=probe_file_id,
         )
 
+    def _save_entries(self, entries: list[CachedProxyEntry]) -> None:
+        deduped: dict[str, CachedProxyEntry] = {}
+        for e in entries:
+            if e.endpoint.uri not in deduped:
+                deduped[e.endpoint.uri] = e
+        sorted_entries = sorted(
+            deduped.values(),
+            key=lambda e: e.latency_ms if e.latency_ms is not None else 9999.0,
+        )
+        self.cache.save(sorted_entries)
+
     def _save_healthy(self, results: list[HealthResult]) -> None:
-        healthy = [
-            CachedProxyEntry(endpoint=r.endpoint, latency_ms=r.latency_ms)
-            for r in results
-            if r.ok
-        ]
-        healthy.sort(key=lambda e: e.latency_ms if e.latency_ms is not None else 9999.0)
-        self.cache.save(healthy)
+        self._save_entries(
+            [
+                CachedProxyEntry(endpoint=r.endpoint, latency_ms=r.latency_ms)
+                for r in results
+                if r.ok
+            ]
+        )
 
     async def recheck_cached(
         self,
@@ -87,19 +102,25 @@ class ProxyManager:
         concurrency: int | None = None,
         target_healthy: int | None = None,
         probe_file_id: str | None = None,
+        exclude_uris: set[str] | None = None,
         save_cache: bool = True,
         on_status: StatusCallback | None = None,
         on_progress: CheckProgressCallback | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> list[HealthResult]:
         candidates: list[ProxyEndpoint] = []
-        seen: set[str] = set()
+        seen: set[str] = set(exclude_uris or ())
 
         async def _fetch_all(client: httpx.AsyncClient) -> None:
             for name in sources:
                 _emit(on_status, f"Fetching proxies from {name}...")
-                provider = create_source(name)
-                fetched = await provider.fetch(client)
+                try:
+                    provider = create_source(name)
+                    fetched = await provider.fetch(client)
+                except Exception as exc:
+                    logger.debug("Failed fetching source %s: %s: %s", name, type(exc).__name__, exc)
+                    _emit(on_status, f"Warning: failed to fetch {name} ({type(exc).__name__}).")
+                    continue
                 _emit(on_status, f"Fetched {len(fetched)} candidates from {name}.")
                 for ep in fetched:
                     if ep.uri not in seen:
@@ -135,63 +156,75 @@ class ProxyManager:
         refresh: bool = False,
         include_direct: bool = True,
         target_healthy: int | None = None,
+        min_healthy: int = 0,
         probe_file_id: str | None = None,
         on_status: StatusCallback | None = None,
         on_progress: CheckProgressCallback | None = None,
+        http_client: httpx.AsyncClient | None = None,
     ) -> ProxyPool:
-        endpoints: list[ProxyEndpoint] = []
-        latencies: dict[str, float] = {}
+        healthy_entries: list[CachedProxyEntry] = []
 
         if not refresh:
             fresh_entries = self.cache.load(ignore_ttl=False)
             if fresh_entries and probe_file_id is None:
                 _emit(on_status, f"Using {len(fresh_entries)} cached healthy proxies.")
-                for entry in fresh_entries:
-                    endpoints.append(entry.endpoint)
-                    if entry.latency_ms is not None:
-                        latencies[entry.endpoint.uri] = entry.latency_ms
-                return ProxyPool(
-                    endpoints,
-                    include_direct=include_direct,
-                    initial_latencies=latencies,
-                )
-
-            cached_entries = fresh_entries or self.cache.load(ignore_ttl=True)
-            if cached_entries:
-                rechecked = await self.recheck_cached(
-                    probe_file_id=probe_file_id,
-                    save_cache=True,
-                    on_status=on_status,
-                    on_progress=on_progress,
-                )
-                for r in rechecked:
-                    if r.ok:
-                        endpoints.append(r.endpoint)
-                        if r.latency_ms is not None:
-                            latencies[r.endpoint.uri] = r.latency_ms
-                if endpoints:
-                    _emit(on_status, f"Found {len(endpoints)} eligible proxies from cache.")
-                    return ProxyPool(
-                        endpoints,
-                        include_direct=include_direct,
-                        initial_latencies=latencies,
+                healthy_entries = fresh_entries
+            else:
+                cached_entries = fresh_entries or self.cache.load(ignore_ttl=True)
+                if cached_entries:
+                    rechecked = await self.recheck_cached(
+                        probe_file_id=probe_file_id,
+                        save_cache=True,
+                        on_status=on_status,
+                        on_progress=on_progress,
                     )
+                    healthy_entries = [
+                        CachedProxyEntry(endpoint=r.endpoint, latency_ms=r.latency_ms)
+                        for r in rechecked
+                        if r.ok
+                    ]
 
-        if sources:
+        needs_replenish = refresh or (min_healthy > 0 and len(healthy_entries) < min_healthy)
+        active_sources = sources if sources else (list(source_names()) if needs_replenish else [])
+
+        if (needs_replenish or (not healthy_entries and sources)) and active_sources:
+            if not refresh and healthy_entries and min_healthy > 0:
+                _emit(
+                    on_status,
+                    f"Only {len(healthy_entries)} eligible proxies in cache "
+                    f"(min {min_healthy}); replenishing online...",
+                )
+            need = (
+                max(1, target_healthy - len(healthy_entries))
+                if target_healthy is not None
+                else None
+            )
             results = await self.refresh(
-                sources=sources,
-                target_healthy=target_healthy,
+                sources=active_sources,
+                target_healthy=need,
                 probe_file_id=probe_file_id,
-                save_cache=True,
+                exclude_uris={e.endpoint.uri for e in healthy_entries},
+                save_cache=False,
                 on_status=on_status,
                 on_progress=on_progress,
+                http_client=http_client,
             )
             for r in results:
                 if r.ok:
-                    endpoints.append(r.endpoint)
-                    if r.latency_ms is not None:
-                        latencies[r.endpoint.uri] = r.latency_ms
+                    healthy_entries.append(
+                        CachedProxyEntry(endpoint=r.endpoint, latency_ms=r.latency_ms)
+                    )
+            self._save_entries(healthy_entries)
 
+        if healthy_entries:
+            _emit(on_status, f"Ready with {len(healthy_entries)} eligible proxies.")
+
+        endpoints = [e.endpoint for e in healthy_entries]
+        latencies = {
+            e.endpoint.uri: e.latency_ms
+            for e in healthy_entries
+            if e.latency_ms is not None
+        }
         return ProxyPool(
             endpoints,
             include_direct=include_direct,
