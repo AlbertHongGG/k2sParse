@@ -1,3 +1,11 @@
-from .service import K2SService, resolve_output_path, sanitize_filename
+from .download_usecase import DownloadUseCase, build_k2s_client, fetch_file_info
+from .proxy_manager import ProxyManager
+from .url_resolver import DownloadUrlResolver
 
-__all__ = ["K2SService", "resolve_output_path", "sanitize_filename"]
+__all__ = [
+    "DownloadUrlResolver",
+    "DownloadUseCase",
+    "ProxyManager",
+    "build_k2s_client",
+    "fetch_file_info",
+]

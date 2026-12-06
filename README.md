@@ -1,6 +1,6 @@
 # k2s-cli
 
-Keep2Share (`k2s.cc` / `keep2share.cc`) 非同步 CLI 下載工具，支援 `http://` 與 `socks5://` 代理池、斷點續傳與單連線自動降級。
+Keep2Share (`k2s.cc` / `keep2share.cc`) 非同步 CLI 下載工具，支援 `http://` 與 `socks5://` 線上代理池、斷點續傳與單連線自動降級。
 
 ## 安裝
 
@@ -22,7 +22,7 @@ uv tool install .
 | :--- | :--- |
 | `k2s info <url>` | 查詢檔案名稱、大小、是否支援免費下載 |
 | `k2s download <url>` | 下載檔案（支援斷點續傳與 Proxy 池） |
-| `k2s proxy <subcommand>` | 管理與測活 Proxy（`sources` / `check` / `list`） |
+| `k2s proxy <subcommand>` | 管理與測活線上 Proxy（`sources` / `check` / `list`） |
 | `k2s auth <subcommand>` | 管理選用帳號 Token（`login` / `status` / `logout`） |
 
 ---
@@ -42,7 +42,7 @@ uv run k2s info <URL_OR_FILE_ID> [參數]
 
 **範例：**
 ```powershell
-uv run k2s info "https://k2s.cc/file/3157e50285e33/Love%20is%20Undead.rar"
+uv run k2s info "https://k2s.cc/file/3157e50285e33/test.rar"
 uv run k2s info 3157e50285e33 --json
 ```
 
@@ -72,11 +72,9 @@ uv run k2s download <URL_OR_FILE_ID> [參數]
 ### Proxy 與驗證碼設定
 | 參數 | 簡寫 | 預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
-| `--proxy URI` | `-p` | 無 | 指定單一或多組代理（可重複帶入），支援 `http://`、`socks5://` |
-| `--proxy-file PATH` | — | 無 | 從文字檔讀取代理清單（每行一筆，支援 `#` 註解） |
-| `--proxy-source NAME` | — | 無 | 下載前即時抓取並測活公開來源（`proxyscrape` / `geonode` / `env`） |
+| `--proxy-source NAME` | — | 無（使用快取 + 直連） | 下載前即時抓取並測活指定線上來源（可重複帶入） |
 | `--no-direct` | — | `False` | 停用本機直連備援，強制只走 Proxy |
-| `--open-captcha / --no-open-captcha` | — | `--open-captcha` | 取得圖形驗證碼時是否自動開啟圖片檢視器（SSH/純終端請加 `--no-open-captcha`） |
+| `--open-captcha / --no-open-captcha` | — | `--open-captcha` | 取得圖形驗證碼時是否自動開啟圖片檢視器（純終端請加 `--no-open-captcha`） |
 
 ### 通用參數
 | 參數 | 簡寫 | 預設值 | 說明 |
@@ -86,25 +84,21 @@ uv run k2s download <URL_OR_FILE_ID> [參數]
 
 **範例：**
 ```powershell
-# 直接下載（自動使用本機與已快取的可用 Proxy）
-uv run k2s download "https://k2s.cc/file/3157e50285e33/Love%20is%20Undead.rar"
+# 使用快取內的可用 Proxy 與本機直連下載
+uv run k2s download "https://k2s.cc/file/3157e50285e33/test.rar"
 
-# 指定本機 SOCKS5 代理（如 Clash / SSH tunnel），8 連線下載
-uv run k2s download 3157e50285e33 -p socks5://127.0.0.1:1080 --no-direct -c 8
-
-# 使用自備代理清單檔案並指定輸出資料夾
-uv run k2s download 3157e50285e33 --proxy-file proxies.txt -o D:\Downloads\
+# 下載前即時向 proxyscrape 與 geonode 更新代理並強制只走 Proxy
+uv run k2s download 3157e50285e33 --proxy-source proxyscrape --proxy-source geonode --no-direct -c 8
 ```
 
 ---
 
 ## 3. Proxy 管理：`k2s proxy`
 
-### `k2s proxy sources` — 列出內建 Proxy 來源名稱
+### `k2s proxy sources` — 列出所有自動偵測到的線上 Proxy 來源
 ```powershell
 uv run k2s proxy sources
 ```
-目前內建：`env`（讀取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`）、`proxyscrape`（v4 HTTP+SOCKS5）、`geonode`。
 
 ### `k2s proxy check` — 抓取並對 `k2s.cc/api/v2/test` 測活
 ```powershell
@@ -113,9 +107,7 @@ uv run k2s proxy check [參數]
 
 | 參數 | 簡寫 | 預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
-| `--source NAME` | `-s` | `proxyscrape` | 指定內建來源（可重複帶入多個） |
-| `--proxy-file PATH` | — | 無 | 測試自訂代理清單檔 |
-| `--proxy URI` | `-p` | 無 | 測試指定代理 URI |
+| `--source NAME` | `-s` | `proxyscrape` | 指定 Proxy 來源名稱（可重複帶入多個） |
 | `--concurrency N` | `-c` | `50` | 測活併發數 |
 | `--no-save` | — | `False` | 僅顯示結果，不寫入本機快取 |
 | `--config PATH` | — | 系統預設 | 指定自訂 `config.toml` 路徑 |
@@ -127,9 +119,29 @@ uv run k2s proxy list [--config PATH]
 
 ---
 
-## 4. 帳號驗證（選用）：`k2s auth`
+## 4. 新增 / 移除 Proxy 來源（1 檔擴充規範）
 
-若有 Keep2Share 帳號（如 Premium），可儲存 Token 以略過免費驗證碼與等待：
+所有 Proxy 來源皆放在 `k2s_cli/proxy/sources/`，系統會自動掃描註冊：
+
+- **新增來源**：在 `k2s_cli/proxy/sources/` 新增一個 `.py` 檔，繼承 `BaseProxySource` 並實作 `_fetch_raw()`：
+  ```python
+  from k2s_cli.proxy.base import BaseProxySource
+
+  class MySource(BaseProxySource):
+      name = "mysource"
+      description = "My custom online proxy API"
+
+      async def _fetch_raw(self, client):
+          resp = await client.get("https://example.com/proxies.txt")
+          resp.raise_for_status()
+          return resp.text.splitlines()
+  ```
+  存檔後 `k2s proxy sources`、`--source mysource`、`--proxy-source mysource` 立即生效，不需修改任何其他檔案。
+- **移除來源**：直接刪除 `k2s_cli/proxy/sources/<name>.py` 即可。
+
+---
+
+## 5. 帳號驗證（選用）：`k2s auth`
 
 | 指令 | 說明 |
 | :--- | :--- |
@@ -141,7 +153,7 @@ uv run k2s proxy list [--config PATH]
 
 ---
 
-## 檔案與快取位置
+## 設定與快取位置
 
 - **設定檔**：Windows `%APPDATA%\k2s-cli\config.toml`（Linux/macOS `~/.config/k2s-cli/config.toml`）
 - **Token 檔**：同設定目錄下 `auth.json`

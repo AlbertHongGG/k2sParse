@@ -7,33 +7,34 @@ import pytest
 
 from k2s_cli.errors import NoWorkingProxyError
 from k2s_cli.models import DIRECT, ProxyEndpoint
-from k2s_cli.proxy.cache import CachedProxyEntry, ProxyCache
-from k2s_cli.proxy.checker import K2SProxyChecker
-from k2s_cli.proxy.pool import ProxyPool
-from k2s_cli.proxy.providers import (
-    FileProvider,
-    GeoNodeProvider,
-    ProxyScrapeV4Provider,
-    StaticProvider,
+from k2s_cli.proxy import (
+    BaseProxySource,
+    K2SProxyChecker,
+    ProxyCache,
+    ProxyPool,
+    create_source,
+    source_names,
 )
-from k2s_cli.proxy.registry import PROVIDER_NAMES, build_provider
+from k2s_cli.proxy.cache import CachedProxyEntry
 
 
-async def test_static_and_file_providers(tmp_path):
-    static = StaticProvider(["1.2.3.4:8080", "socks5://5.6.7.8:1080", "1.2.3.4:8080"])
+class _CustomTestSource(BaseProxySource):
+    name = "custom"
+    description = "Custom test source"
+
+    async def _fetch_raw(self, client: httpx.AsyncClient):
+        return ["1.2.3.4:8080", "bad-entry", "socks5://5.6.7.8:1080", "1.2.3.4:8080", ""]
+
+
+async def test_base_proxy_source_normalizes_and_dedupes():
+    src = _CustomTestSource()
     async with httpx.AsyncClient() as client:
-        eps = await static.fetch(client)
+        eps = await src.fetch(client)
     assert [e.uri for e in eps] == ["http://1.2.3.4:8080", "socks5://5.6.7.8:1080"]
-
-    pfile = tmp_path / "proxies.txt"
-    pfile.write_text("# comment\n\n9.9.9.9:3128 # inline\nsocks5://10.0.0.1:1080\nbad-line\n")
-    fp = FileProvider(pfile)
-    async with httpx.AsyncClient() as client:
-        feps = await fp.fetch(client)
-    assert [e.uri for e in feps] == ["http://9.9.9.9:3128", "socks5://10.0.0.1:1080"]
+    assert all(e.source == "custom" for e in eps)
 
 
-async def test_proxyscrape_v4_and_geonode_providers():
+async def test_proxyscrape_v4_and_geonode_sources():
     def handler(request: httpx.Request) -> httpx.Response:
         if "proxyscrape" in request.url.host:
             proto = request.url.params.get("protocol")
@@ -49,8 +50,8 @@ async def test_proxyscrape_v4_and_geonode_providers():
 
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport) as client:
-        ps = await ProxyScrapeV4Provider().fetch(client)
-        gn = await GeoNodeProvider().fetch(client)
+        ps = await create_source("proxyscrape").fetch(client)
+        gn = await create_source("geonode").fetch(client)
 
     assert [e.uri for e in ps] == [
         "http://1.1.1.1:80",
@@ -60,12 +61,12 @@ async def test_proxyscrape_v4_and_geonode_providers():
     assert [e.uri for e in gn] == ["socks5://4.4.4.4:1080"]
 
 
-def test_registry_build():
-    for name in PROVIDER_NAMES:
-        provider = build_provider(name)
-        assert provider.name == name
+def test_registry_auto_discovery():
+    names = source_names()
+    assert "proxyscrape" in names
+    assert "geonode" in names
     with pytest.raises(ValueError):
-        build_provider("nonexistent")
+        create_source("nonexistent")
 
 
 async def test_k2s_proxy_checker():

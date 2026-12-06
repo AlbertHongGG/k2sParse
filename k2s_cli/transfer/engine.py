@@ -12,6 +12,7 @@ from ..errors import DownloadCancelledError, RangeNotSupportedError, TransferErr
 from ..models import ChunkSpec, ProxyEndpoint
 from ..proxy.pool import ProxyPool
 from .planner import build_chunks
+from .probe import RemoteProbe
 from .store import TransferStore
 
 TransportFactory = Callable[[ProxyEndpoint], httpx.AsyncBaseTransport] | None
@@ -57,6 +58,11 @@ class DownloadEngine:
         self.max_chunk_retries = max_chunk_retries
         self.reporter = reporter or NullProgressReporter()
         self.transport_factory = transport_factory
+        self._probe = RemoteProbe(
+            user_agent=user_agent,
+            timeout_sec=request_timeout_sec,
+            transport_factory=transport_factory,
+        )
 
     def _build_client(self, proxy: ProxyEndpoint) -> httpx.AsyncClient:
         kwargs: dict[str, object] = {
@@ -69,33 +75,6 @@ class DownloadEngine:
         elif proxy.httpx_proxy is not None:
             kwargs["proxy"] = proxy.httpx_proxy
         return httpx.AsyncClient(**kwargs)  # type: ignore[arg-type]
-
-    async def _probe_target(
-        self,
-        url: str,
-        proxy: ProxyEndpoint,
-    ) -> tuple[int, bool]:
-        async with self._build_client(proxy) as client:
-            head_resp = await client.head(url)
-            if head_resp.status_code < 400:
-                cl = head_resp.headers.get("Content-Length")
-                accept = head_resp.headers.get("Accept-Ranges", "").lower() == "bytes"
-                if cl is not None and int(cl) >= 0:
-                    return int(cl), accept
-
-            # Fallback probe via Range: bytes=0-0
-            probe_resp = await client.get(url, headers={"Range": "bytes=0-0"})
-            if probe_resp.status_code == 206:
-                content_range = probe_resp.headers.get("Content-Range", "")
-                if "/" in content_range:
-                    total_str = content_range.rsplit("/", 1)[-1]
-                    if total_str.isdigit():
-                        return int(total_str), True
-            cl = probe_resp.headers.get("Content-Length")
-            if cl is not None and cl.isdigit():
-                return int(cl), False
-
-        raise TransferError("Unable to determine remote file size.")
 
     async def download(
         self,
@@ -115,7 +94,9 @@ class DownloadEngine:
 
         async with proxy_pool.acquire() as probe_lease:
             try:
-                total_size, accept_ranges = await self._probe_target(urls[0], probe_lease.endpoint)
+                probe_res = await self._probe.inspect(urls[0], probe_lease.endpoint)
+                total_size = probe_res.total_size
+                accept_ranges = probe_res.accept_ranges
                 probe_lease.mark_success()
             except Exception:
                 probe_lease.mark_failure()

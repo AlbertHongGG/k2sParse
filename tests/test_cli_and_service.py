@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typer.testing import CliRunner
 
-from k2s_cli.app.service import resolve_output_path, sanitize_filename
 from k2s_cli.cli.main import app
 from k2s_cli.models import FileInfo
+from k2s_cli.transfer import resolve_output_path, sanitize_filename
 
 runner = CliRunner()
 
@@ -43,7 +43,7 @@ def test_cli_auth_status_and_info(tmp_path, monkeypatch):
     assert auth_res.exit_code == 0
     assert "Not authenticated" in auth_res.stdout
 
-    async def fake_get_info(self, url_or_id: str) -> FileInfo:
+    async def fake_fetch_info(cfg, url_or_id: str) -> FileInfo:
         return FileInfo(
             file_id="3157e50285e33",
             name="Love is Undead.rar",
@@ -52,7 +52,7 @@ def test_cli_auth_status_and_info(tmp_path, monkeypatch):
             is_available_for_free=True,
         )
 
-    monkeypatch.setattr("k2s_cli.cli.main.K2SService.get_info", fake_get_info)
+    monkeypatch.setattr("k2s_cli.cli.commands.info.fetch_file_info", fake_fetch_info)
     info_res = runner.invoke(app, ["info", "3157e50285e33", "--json"])
     assert info_res.exit_code == 0
     assert '"name": "Love is Undead.rar"' in info_res.stdout
