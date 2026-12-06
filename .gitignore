@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Build & packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Tool caches & coverage
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# k2s-cli runtime & partial download artifacts
+*.part
+*.k2s.meta.json
+*.tmp
+k2s_captcha_*.png
+proxies.txt
+urls.json
+*.log
+
+# Environment variables & secrets
+.env
+.env.*
+auth.json
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+
+
+Reference/
