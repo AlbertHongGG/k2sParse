@@ -3,16 +3,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 import httpx
 
+from ..http_factory import TransportFactory, build_async_client
 from ..models import HealthResult, ProxyEndpoint, ProxyScheme
 from .base import CheckProgressCallback
 
 logger = logging.getLogger(__name__)
-
-TransportFactory = Callable[[ProxyEndpoint], httpx.AsyncBaseTransport] | None
 
 _SCHEME_PRIORITY: dict[ProxyScheme, int] = {
     ProxyScheme.SOCKS5: 0,
@@ -93,21 +92,17 @@ class K2SProxyChecker:
 
     async def check_one(self, endpoint: ProxyEndpoint) -> HealthResult:
         started = time.monotonic()
-        kwargs: dict[str, object] = {
-            "timeout": self.timeout_sec,
-            "http2": False,
-        }
-        if self.transport_factory is not None:
-            kwargs["transport"] = self.transport_factory(endpoint)
-        elif endpoint.httpx_proxy is not None:
-            kwargs["proxy"] = endpoint.httpx_proxy
-
         url = f"{self.base_url}/getUrl" if self.probe_file_id else f"{self.base_url}/test"
         payload = {"file_id": self.probe_file_id} if self.probe_file_id else {}
         hard_timeout = self.timeout_sec + min(1.5, self.timeout_sec)
 
         async def _probe() -> HealthResult:
-            async with httpx.AsyncClient(**kwargs) as client:  # type: ignore[arg-type]
+            async with build_async_client(
+                endpoint,
+                timeout=self.timeout_sec,
+                http2=False,
+                transport_factory=self.transport_factory,
+            ) as client:
                 resp = await client.post(url, json=payload)
                 latency = (time.monotonic() - started) * 1000.0
                 return self._evaluate_response(endpoint, resp, latency)

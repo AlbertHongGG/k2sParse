@@ -1,15 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from dataclasses import dataclass
 
-import httpx
-
 from ..errors import TransferError
+from ..http_factory import TransportFactory, build_async_client
 from ..models import ProxyEndpoint
-
-TransportFactory = Callable[[ProxyEndpoint], httpx.AsyncBaseTransport] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,23 +28,16 @@ class RemoteProbe:
         self.timeout_sec = timeout_sec
         self.transport_factory = transport_factory
 
-    def _build_client(self, proxy: ProxyEndpoint) -> httpx.AsyncClient:
-        kwargs: dict[str, object] = {
-            "timeout": self.timeout_sec,
-            "headers": {"User-Agent": self.user_agent},
-            "follow_redirects": True,
-        }
-        if self.transport_factory is not None:
-            kwargs["transport"] = self.transport_factory(proxy)
-        elif proxy.httpx_proxy is not None:
-            kwargs["proxy"] = proxy.httpx_proxy
-        return httpx.AsyncClient(**kwargs)  # type: ignore[arg-type]
-
     async def inspect(self, url: str, proxy: ProxyEndpoint) -> ProbeResult:
         hard_timeout = self.timeout_sec + min(2.0, self.timeout_sec)
 
         async def _run() -> ProbeResult:
-            async with self._build_client(proxy) as client:
+            async with build_async_client(
+                proxy,
+                timeout=self.timeout_sec,
+                user_agent=self.user_agent,
+                transport_factory=self.transport_factory,
+            ) as client:
                 head_resp = await client.head(url)
                 if head_resp.status_code < 400:
                     cl = head_resp.headers.get("Content-Length")

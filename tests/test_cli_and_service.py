@@ -46,13 +46,9 @@ def test_cli_help_and_proxy_sources():
     assert "--log-file" in dl_help.stdout
 
 
-def test_cli_auth_status_and_info(tmp_path, monkeypatch):
+def test_cli_info(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-
-    auth_res = runner.invoke(app, ["auth", "status"])
-    assert auth_res.exit_code == 0
-    assert "Not authenticated" in auth_res.stdout
 
     async def fake_fetch_info(cfg, url_or_id: str) -> FileInfo:
         return FileInfo(

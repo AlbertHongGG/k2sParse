@@ -10,7 +10,7 @@ from k2s_cli.app import DownloadUrlResolver
 from k2s_cli.errors import NoWorkingProxyError
 from k2s_cli.models import DIRECT, CaptchaChallenge, ProxyEndpoint
 from k2s_cli.proxy import ProxyPool
-from k2s_cli.transfer import NullProgressReporter
+from k2s_cli.reporting import NullProgressReporter
 
 
 class _FakePrompter:

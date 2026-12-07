@@ -4,13 +4,13 @@ import math
 from pathlib import Path
 
 from ..api import K2SClient, extract_file_id
-from ..auth import TokenStore
 from ..captcha import CaptchaPrompter
 from ..config import AppConfig
 from ..errors import FileNotAvailableError, PremiumOnlyError
 from ..models import FileInfo
 from ..proxy import CheckProgressCallback
-from ..transfer import DownloadEngine, ProgressReporter, resolve_output_path, verify_file
+from ..reporting import ProgressReporter
+from ..transfer import DownloadEngine, resolve_output_path, verify_file
 from .proxy_manager import ProxyManager
 from .url_resolver import DownloadUrlResolver
 
@@ -20,7 +20,6 @@ def build_k2s_client(config: AppConfig) -> K2SClient:
         domain=config.api_domain,
         timeout_sec=config.request_timeout_sec,
         user_agent=config.user_agent,
-        access_token=TokenStore(config).load(),
     )
 
 
@@ -67,7 +66,7 @@ class DownloadUseCase:
             info = infos[0]
             if not info.is_available:
                 raise FileNotAvailableError(f"File {info.name!r} is unavailable", error_code=42)
-            if not info.is_available_for_free and not client.access_token:
+            if not info.is_available_for_free:
                 raise PremiumOnlyError(
                     f"File {info.name!r} requires a Premium account.",
                     error_code=43,

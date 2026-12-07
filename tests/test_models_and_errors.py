@@ -60,13 +60,11 @@ def test_chunk_spec_properties():
     assert chunk.range_header == "bytes=0-1023"
 
 
-def test_load_config_from_toml_and_env(tmp_path, monkeypatch):
+def test_load_config_from_toml(tmp_path):
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text('api_domain = "keep2share.cc"\ndefault_concurrency = 4\n', encoding="utf-8")
-    monkeypatch.setenv("K2S_ACCESS_TOKEN", "secret-tok")
 
     cfg = load_config(cfg_file)
     assert isinstance(cfg, AppConfig)
     assert cfg.api_domain == "keep2share.cc"
     assert cfg.default_concurrency == 4
-    assert cfg.access_token == "secret-tok"

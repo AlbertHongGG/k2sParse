@@ -4,12 +4,12 @@ import asyncio
 import logging
 import re
 import time
-from collections.abc import Callable
 from typing import Any
 
 import httpx
 
-from ..errors import InvalidURLError, K2SAPIError, NonJSONResponseError, map_api_error
+from ..errors import InvalidURLError, NonJSONResponseError, map_api_error
+from ..http_factory import TransportFactory, build_async_client
 from ..models import DIRECT, CaptchaChallenge, DownloadTicket, FileInfo, ProxyEndpoint
 
 logger = logging.getLogger(__name__)
@@ -19,8 +19,6 @@ _URL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _BARE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9]{8,24}$")
-
-TransportFactory = Callable[[ProxyEndpoint], httpx.AsyncBaseTransport] | None
 
 
 def extract_file_id(url_or_id: str) -> str:
@@ -42,13 +40,11 @@ class K2SClient:
         domain: str = "k2s.cc",
         timeout_sec: float = 20.0,
         user_agent: str = "k2s-cli/0.1",
-        access_token: str | None = None,
         transport_factory: TransportFactory = None,
     ) -> None:
         self.base_url = f"https://{domain}/api/v2"
         self.timeout_sec = timeout_sec
         self.user_agent = user_agent
-        self.access_token = access_token
         self.transport_factory = transport_factory
         self._clients: dict[str, httpx.AsyncClient] = {}
 
@@ -66,16 +62,12 @@ class K2SClient:
     def _get_client(self, proxy: ProxyEndpoint) -> httpx.AsyncClient:
         client = self._clients.get(proxy.uri)
         if client is None:
-            kwargs: dict[str, Any] = {
-                "timeout": self.timeout_sec,
-                "headers": {"User-Agent": self.user_agent},
-                "follow_redirects": True,
-            }
-            if self.transport_factory is not None:
-                kwargs["transport"] = self.transport_factory(proxy)
-            elif proxy.httpx_proxy is not None:
-                kwargs["proxy"] = proxy.httpx_proxy
-            client = httpx.AsyncClient(**kwargs)
+            client = build_async_client(
+                proxy,
+                timeout=self.timeout_sec,
+                user_agent=self.user_agent,
+                transport_factory=self.transport_factory,
+            )
             self._clients[proxy.uri] = client
         return client
 
@@ -208,13 +200,9 @@ class K2SClient:
         free_download_key: str | None = None,
         captcha_challenge: str | None = None,
         captcha_response: str | None = None,
-        access_token: str | None = None,
         proxy: ProxyEndpoint = DIRECT,
     ) -> DownloadTicket:
         payload: dict[str, Any] = {"file_id": file_id}
-        token = access_token or self.access_token
-        if token:
-            payload["access_token"] = token
         if free_download_key:
             payload["free_download_key"] = free_download_key
         if captcha_challenge is not None:
@@ -229,20 +217,3 @@ class K2SClient:
             time_wait=int(data.get("time_wait") or 0),
             url=data.get("url"),
         )
-
-    async def login(
-        self,
-        username: str,
-        password: str,
-        *,
-        proxy: ProxyEndpoint = DIRECT,
-    ) -> str:
-        data = await self._post_json(
-            "login",
-            {"username": username, "password": password},
-            proxy=proxy,
-        )
-        token = data.get("auth_token") or data.get("access_token")
-        if not token:
-            raise K2SAPIError("Login succeeded but no auth_token was returned", payload=data)
-        return str(token)

@@ -15,7 +15,7 @@ from ..errors import (
 )
 from ..models import DownloadTicket, ProxyEndpoint
 from ..proxy import ProxyPool
-from ..transfer import ProgressReporter
+from ..reporting import ProgressReporter
 
 logger = logging.getLogger(__name__)
 
@@ -103,12 +103,6 @@ class DownloadUrlResolver:
         desired_count: int,
         reporter: ProgressReporter,
     ) -> list[str]:
-        if client.access_token:
-            ticket = await client.get_url(file_id)
-            if ticket.url:
-                reporter.on_status("Acquired authenticated download URL.")
-                return [ticket.url]
-
         tried: set[str] = set()
         total_channels = len(proxy_pool)
 

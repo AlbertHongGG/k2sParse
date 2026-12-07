@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
 
 import httpx
 
@@ -16,73 +16,17 @@ from ..errors import (
     RangeNotSupportedError,
     TransferError,
 )
-from ..models import ChunkSpec, ProxyEndpoint
+from ..http_factory import TransportFactory, build_async_client
+from ..models import ChunkSpec
 from ..proxy.pool import ProxyPool
+from ..reporting import NullProgressReporter, ProgressReporter
 from .planner import build_chunks
 from .probe import RemoteProbe
+from .speed import SpeedMonitor
 from .store import TransferStore
 from .url_pool import UrlPool, UrlPoolBusyError
 
 logger = logging.getLogger(__name__)
-
-TransportFactory = Callable[[ProxyEndpoint], httpx.AsyncBaseTransport] | None
-
-
-class ProgressReporter(Protocol):
-    def on_start(
-        self,
-        total_bytes: int,
-        chunks_total: int,
-        resumed_bytes: int = 0,
-        resumed_chunks: int = 0,
-    ) -> None: ...
-    def on_advance(self, bytes_delta: int, chunks_done_delta: int = 0) -> None: ...
-    def on_status(self, message: str) -> None: ...
-    def on_live_status(self, message: str) -> None: ...
-    def on_chunk_start(
-        self,
-        chunk_index: int,
-        total_bytes: int,
-        proxy_label: str,
-        resumed_bytes: int = 0,
-    ) -> None: ...
-    def on_chunk_advance(self, chunk_index: int, bytes_delta: int) -> None: ...
-    def on_chunk_finish(self, chunk_index: int, ok: bool) -> None: ...
-
-
-class NullProgressReporter:
-    def on_start(
-        self,
-        total_bytes: int,
-        chunks_total: int,
-        resumed_bytes: int = 0,
-        resumed_chunks: int = 0,
-    ) -> None:
-        pass
-
-    def on_advance(self, bytes_delta: int, chunks_done_delta: int = 0) -> None:
-        pass
-
-    def on_status(self, message: str) -> None:
-        pass
-
-    def on_live_status(self, message: str) -> None:
-        pass
-
-    def on_chunk_start(
-        self,
-        chunk_index: int,
-        total_bytes: int,
-        proxy_label: str,
-        resumed_bytes: int = 0,
-    ) -> None:
-        pass
-
-    def on_chunk_advance(self, chunk_index: int, bytes_delta: int) -> None:
-        pass
-
-    def on_chunk_finish(self, chunk_index: int, ok: bool) -> None:
-        pass
 
 
 class _SingleStreamFallback(Exception):
@@ -97,51 +41,6 @@ class _UrlConflictError(Exception):
     """Internal signal when CDN returns HTTP 409 (URL busy/conflict, not a proxy fault)."""
 
 
-class _SpeedMonitor:
-    """Tracks real received bytes independent of disk write buffering."""
-
-    def __init__(self, *, min_speed_bps: int, grace_sec: float) -> None:
-        self.min_speed_bps = min_speed_bps
-        self.grace_sec = grace_sec
-        self._started: float = 0.0
-        self._last_sample: float = 0.0
-        self._bytes: int = 0
-
-    def start(self) -> None:
-        now = time.monotonic()
-        self._started = now
-        self._last_sample = now
-
-    def record(self, n_bytes: int) -> None:
-        self._bytes += n_bytes
-
-    @property
-    def total_bytes(self) -> int:
-        return self._bytes
-
-    def elapsed(self) -> float:
-        if self._started <= 0.0:
-            return 0.0
-        return max(0.001, time.monotonic() - self._started)
-
-    def average_bps(self) -> float:
-        return self._bytes / self.elapsed()
-
-    def sample_if_due(self, interval_sec: float = 2.0) -> float | None:
-        now = time.monotonic()
-        if self._started <= 0.0 or (now - self._last_sample) < interval_sec:
-            return None
-        self._last_sample = now
-        return self.average_bps()
-
-    def is_too_slow(self) -> bool:
-        return (
-            self.min_speed_bps > 0
-            and self.elapsed() >= self.grace_sec
-            and self.average_bps() < self.min_speed_bps
-        )
-
-
 @dataclass(slots=True)
 class _ChunkWork:
     spec: ChunkSpec
@@ -149,16 +48,12 @@ class _ChunkWork:
     failures: int = 0
 
     @property
-    def remaining(self) -> int:
-        return self.spec.size - self.written
-
-    @property
     def current_range_header(self) -> str:
         return f"bytes={self.spec.start + self.written}-{self.spec.end}"
 
 
 class DownloadEngine:
-    """Work-stealing async downloader with sub-chunk resume and slow-proxy eviction."""
+    """Work-stealing async downloader with sub-chunk resume, hard timeouts, and slow eviction."""
 
     def __init__(
         self,
@@ -188,17 +83,9 @@ class DownloadEngine:
             transport_factory=transport_factory,
         )
 
-    def _build_client(self, proxy: ProxyEndpoint) -> httpx.AsyncClient:
-        kwargs: dict[str, object] = {
-            "timeout": httpx.Timeout(self.request_timeout_sec, read=self.stall_timeout_sec),
-            "headers": {"User-Agent": self.user_agent},
-            "follow_redirects": True,
-        }
-        if self.transport_factory is not None:
-            kwargs["transport"] = self.transport_factory(proxy)
-        elif proxy.httpx_proxy is not None:
-            kwargs["proxy"] = proxy.httpx_proxy
-        return httpx.AsyncClient(**kwargs)  # type: ignore[arg-type]
+    @property
+    def _connect_hard_timeout(self) -> float:
+        return self.request_timeout_sec + min(2.0, self.request_timeout_sec)
 
     async def download(
         self,
@@ -244,40 +131,39 @@ class DownloadEngine:
         if expected_size is not None and total_size == 0:
             total_size = expected_size
 
-        store = TransferStore(target_path)
+        with TransferStore(target_path) as store:
+            try:
+                if accept_ranges and total_size > 0 and concurrency > 1:
+                    try:
+                        await self._download_chunked(
+                            file_id=file_id,
+                            urls=urls,
+                            store=store,
+                            proxy_pool=proxy_pool,
+                            total_size=total_size,
+                            chunk_size=chunk_size,
+                            concurrency=concurrency,
+                            resume=resume,
+                            md5=md5,
+                        )
+                        return store.finalize()
+                    except _SingleStreamFallback:
+                        self.reporter.on_status(
+                            "Server rejected Range requests; falling back to single-stream."
+                        )
 
-        try:
-            if accept_ranges and total_size > 0 and concurrency > 1:
-                try:
-                    await self._download_chunked(
-                        file_id=file_id,
-                        urls=urls,
-                        store=store,
-                        proxy_pool=proxy_pool,
-                        total_size=total_size,
-                        chunk_size=chunk_size,
-                        concurrency=concurrency,
-                        resume=resume,
-                        md5=md5,
-                    )
-                    return store.finalize()
-                except _SingleStreamFallback:
-                    self.reporter.on_status(
-                        "Server rejected Range requests; falling back to single-stream download."
-                    )
-
-            await self._download_single_stream(
-                file_id=file_id,
-                url=urls[0],
-                store=store,
-                proxy_pool=proxy_pool,
-                total_size=total_size,
-                chunk_size=chunk_size,
-                md5=md5,
-            )
-            return store.finalize()
-        except asyncio.CancelledError as exc:
-            raise DownloadCancelledError("Download cancelled by user.") from exc
+                await self._download_single_stream(
+                    file_id=file_id,
+                    url=urls[0],
+                    store=store,
+                    proxy_pool=proxy_pool,
+                    total_size=total_size,
+                    chunk_size=chunk_size,
+                    md5=md5,
+                )
+                return store.finalize()
+            except asyncio.CancelledError as exc:
+                raise DownloadCancelledError("Download cancelled by user.") from exc
 
     async def _download_chunked(
         self,
@@ -336,16 +222,26 @@ class DownloadEngine:
         remaining_chunks = len(pending)
         last_activity_at = time.monotonic()
 
+        def touch_activity() -> None:
+            nonlocal last_activity_at
+            last_activity_at = time.monotonic()
+
         async def worker() -> None:
-            nonlocal remaining_chunks, last_activity_at
+            nonlocal remaining_chunks
             while True:
                 work = await queue.get()
                 if work is None:
                     return
 
                 try:
-                    done = await self._attempt_chunk(work, url_pool, store, proxy_pool)
-                    last_activity_at = time.monotonic()
+                    done = await self._attempt_chunk(
+                        work,
+                        url_pool,
+                        store,
+                        proxy_pool,
+                        on_activity=touch_activity,
+                    )
+                    touch_activity()
                 except _SingleStreamFallback:
                     raise
                 except (NoWorkingProxyError, UrlPoolBusyError, _UrlConflictError) as exc:
@@ -399,6 +295,8 @@ class DownloadEngine:
         url_pool: UrlPool,
         store: TransferStore,
         proxy_pool: ProxyPool,
+        *,
+        on_activity: Callable[[], None],
     ) -> bool:
         async with url_pool.acquire() as url_lease, proxy_pool.acquire() as lease:
             chunk_idx = work.spec.index
@@ -416,84 +314,93 @@ class DownloadEngine:
                 resumed_bytes=work.written,
             )
 
-            monitor = _SpeedMonitor(
+            monitor = SpeedMonitor(
                 min_speed_bps=self.min_speed_bps,
                 grace_sec=self.speed_grace_sec,
             )
+            client = build_async_client(
+                lease.endpoint,
+                timeout=httpx.Timeout(self.request_timeout_sec, read=self.stall_timeout_sec),
+                user_agent=self.user_agent,
+                transport_factory=self.transport_factory,
+            )
+            stream_ctx = client.stream(
+                "GET",
+                url_lease.url,
+                headers={"Range": work.current_range_header},
+            )
+            resp: httpx.Response | None = None
 
             try:
-                async with (
-                    self._build_client(lease.endpoint) as client,
-                    client.stream(
-                        "GET",
-                        url_lease.url,
-                        headers={"Range": work.current_range_header},
-                    ) as resp,
-                ):
+                resp = await asyncio.wait_for(
+                    stream_ctx.__aenter__(),
+                    timeout=self._connect_hard_timeout,
+                )
+                logger.debug(
+                    "Chunk %d via %s (url_idx=%d) -> HTTP %d "
+                    "(Content-Range=%s, Content-Length=%s)",
+                    chunk_idx,
+                    lease.endpoint.label,
+                    url_lease.index,
+                    resp.status_code,
+                    resp.headers.get("Content-Range"),
+                    resp.headers.get("Content-Length"),
+                )
+                if resp.status_code == 200:
+                    raise _SingleStreamFallback()
+                if resp.status_code == 409:
+                    body_preview = (await resp.aread()).decode("utf-8", "replace")[:120]
                     logger.debug(
-                        "Chunk %d via %s (url_idx=%d) -> HTTP %d "
-                        "(Content-Range=%s, Content-Length=%s)",
+                        "Chunk %d URL #%d HTTP 409 body: %r",
                         chunk_idx,
-                        lease.endpoint.label,
                         url_lease.index,
-                        resp.status_code,
-                        resp.headers.get("Content-Range"),
-                        resp.headers.get("Content-Length"),
+                        body_preview,
                     )
-                    if resp.status_code == 200:
-                        raise _SingleStreamFallback()
-                    if resp.status_code == 409:
-                        body_preview = (await resp.aread()).decode("utf-8", "replace")[:120]
-                        logger.debug(
-                            "Chunk %d URL #%d HTTP 409 body: %r",
-                            chunk_idx,
-                            url_lease.index,
-                            body_preview,
-                        )
-                        url_lease.mark_conflict()
-                        lease.mark_success()
-                        raise _UrlConflictError(f"HTTP 409 on URL #{url_lease.index}")
-                    if resp.status_code == 416:
-                        raise RangeNotSupportedError("HTTP 416 Range Not Satisfiable")
-                    if resp.status_code >= 400:
-                        raise TransferError(f"HTTP {resp.status_code} for chunk {chunk_idx}")
+                    url_lease.mark_conflict()
+                    lease.mark_success()
+                    raise _UrlConflictError(f"HTTP 409 on URL #{url_lease.index}")
+                if resp.status_code == 416:
+                    raise RangeNotSupportedError("HTTP 416 Range Not Satisfiable")
+                if resp.status_code >= 400:
+                    raise TransferError(f"HTTP {resp.status_code} for chunk {chunk_idx}")
 
-                    monitor.start()
-                    buf = bytearray()
+                monitor.start()
+                buf = bytearray()
 
-                    try:
-                        async for piece in resp.aiter_bytes():
-                            monitor.record(len(piece))
-                            buf.extend(piece)
-                            if len(buf) >= 256 * 1024:
-                                data = bytes(buf)
-                                await store.write_at(work.spec.start + work.written, data)
-                                work.written += len(data)
-                                self.reporter.on_advance(len(data))
-                                self.reporter.on_chunk_advance(chunk_idx, len(data))
-                                buf.clear()
-
-                            sampled_bps = monitor.sample_if_due(2.0)
-                            if sampled_bps is not None:
-                                logger.debug(
-                                    "Chunk %d via %s progress=%d/%d (%.1f KB/s)",
-                                    chunk_idx,
-                                    lease.endpoint.label,
-                                    work.written + len(buf),
-                                    work.spec.size,
-                                    sampled_bps / 1024.0,
-                                )
-                                if monitor.is_too_slow():
-                                    raise _SlowProxyError(
-                                        f"Proxy too slow ({sampled_bps / 1024.0:.1f} KB/s)"
-                                    )
-                    finally:
-                        if buf:
+                try:
+                    async for piece in resp.aiter_bytes():
+                        monitor.record(len(piece))
+                        on_activity()
+                        buf.extend(piece)
+                        if len(buf) >= 256 * 1024:
                             data = bytes(buf)
                             await store.write_at(work.spec.start + work.written, data)
                             work.written += len(data)
                             self.reporter.on_advance(len(data))
                             self.reporter.on_chunk_advance(chunk_idx, len(data))
+                            buf.clear()
+
+                        sampled_bps = monitor.sample_if_due(2.0)
+                        if sampled_bps is not None:
+                            logger.debug(
+                                "Chunk %d via %s progress=%d/%d (%.1f KB/s)",
+                                chunk_idx,
+                                lease.endpoint.label,
+                                work.written + len(buf),
+                                work.spec.size,
+                                sampled_bps / 1024.0,
+                            )
+                            if monitor.is_too_slow():
+                                raise _SlowProxyError(
+                                    f"Proxy too slow ({sampled_bps / 1024.0:.1f} KB/s)"
+                                )
+                finally:
+                    if buf:
+                        data = bytes(buf)
+                        await store.write_at(work.spec.start + work.written, data)
+                        work.written += len(data)
+                        self.reporter.on_advance(len(data))
+                        self.reporter.on_chunk_advance(chunk_idx, len(data))
 
                 if work.written != work.spec.size:
                     raise TransferError(
@@ -529,6 +436,12 @@ class DownloadEngine:
                 self.reporter.on_chunk_finish(chunk_idx, ok=False)
                 lease.mark_failure()
                 raise
+            finally:
+                if resp is not None:
+                    with contextlib.suppress(TimeoutError, Exception):
+                        await asyncio.wait_for(stream_ctx.__aexit__(None, None, None), timeout=3.0)
+                with contextlib.suppress(TimeoutError, Exception):
+                    await asyncio.wait_for(client.aclose(), timeout=3.0)
 
     async def _download_single_stream(
         self,
@@ -555,17 +468,25 @@ class DownloadEngine:
             started = time.monotonic()
             offset = 0
             self.reporter.on_chunk_start(0, total_size, lease.endpoint.label, resumed_bytes=0)
+            client = build_async_client(
+                lease.endpoint,
+                timeout=httpx.Timeout(self.request_timeout_sec, read=self.stall_timeout_sec),
+                user_agent=self.user_agent,
+                transport_factory=self.transport_factory,
+            )
+            stream_ctx = client.stream("GET", url)
+            resp: httpx.Response | None = None
             try:
-                async with (
-                    self._build_client(lease.endpoint) as client,
-                    client.stream("GET", url) as resp,
-                ):
-                    resp.raise_for_status()
-                    async for piece in resp.aiter_bytes():
-                        await store.write_at(offset, piece)
-                        offset += len(piece)
-                        self.reporter.on_advance(len(piece))
-                        self.reporter.on_chunk_advance(0, len(piece))
+                resp = await asyncio.wait_for(
+                    stream_ctx.__aenter__(),
+                    timeout=self._connect_hard_timeout,
+                )
+                resp.raise_for_status()
+                async for piece in resp.aiter_bytes():
+                    await store.write_at(offset, piece)
+                    offset += len(piece)
+                    self.reporter.on_advance(len(piece))
+                    self.reporter.on_chunk_advance(0, len(piece))
                 elapsed = max(0.001, time.monotonic() - started)
                 self.reporter.on_chunk_finish(0, ok=True)
                 self.reporter.on_advance(0, chunks_done_delta=1)
@@ -575,3 +496,9 @@ class DownloadEngine:
                 lease.mark_failure()
                 detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
                 raise TransferError(f"Single-stream download failed: {detail}") from exc
+            finally:
+                if resp is not None:
+                    with contextlib.suppress(TimeoutError, Exception):
+                        await asyncio.wait_for(stream_ctx.__aexit__(None, None, None), timeout=3.0)
+                with contextlib.suppress(TimeoutError, Exception):
+                    await asyncio.wait_for(client.aclose(), timeout=3.0)

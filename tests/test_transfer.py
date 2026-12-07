@@ -10,8 +10,15 @@ import pytest
 from k2s_cli.errors import ChecksumMismatchError
 from k2s_cli.models import ProxyEndpoint
 from k2s_cli.proxy.pool import ProxyPool
-from k2s_cli.transfer import DownloadEngine, UrlPool, build_chunks, parse_size, verify_file
-from k2s_cli.transfer.engine import _SpeedMonitor
+from k2s_cli.transfer import (
+    DownloadEngine,
+    SpeedMonitor,
+    TransferStore,
+    UrlPool,
+    build_chunks,
+    parse_size,
+    verify_file,
+)
 
 
 def test_parse_size():
@@ -191,7 +198,7 @@ async def test_single_stream_fallback_when_range_ignored(tmp_path):
 
 
 async def test_speed_monitor_counts_sub_buffer_bytes():
-    monitor = _SpeedMonitor(min_speed_bps=15 * 1024, grace_sec=0.05)
+    monitor = SpeedMonitor(min_speed_bps=15 * 1024, grace_sec=0.05)
     monitor.start()
     monitor.record(150 * 1024)
     await asyncio.sleep(0.06)
@@ -287,3 +294,68 @@ async def test_http_409_does_not_penalize_proxy_or_consume_chunk_retries(tmp_pat
     assert out_file.read_bytes() == payload
     snap = pool.snapshot()[0]
     assert snap["fail_count"] == 0
+
+
+async def test_hung_socks5_stream_connect_is_guarded_by_hard_timeout(tmp_path):
+    payload = b"GUARDED-" * 50  # 400 bytes
+    hung_ep = ProxyEndpoint.parse("socks5://1.1.1.1:1080")
+    good_ep = ProxyEndpoint.parse("socks5://2.2.2.2:1080")
+
+    def factory(ep: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if ep == hung_ep and request.method == "GET":
+                await asyncio.sleep(10.0)
+            if request.method == "HEAD":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Length": str(len(payload)), "Accept-Ranges": "bytes"},
+                )
+            rng = request.headers.get("Range", "")
+            m = re.match(r"bytes=(\d+)-(\d+)", rng)
+            assert m is not None
+            start, end = int(m.group(1)), int(m.group(2))
+            return httpx.Response(
+                206,
+                content=payload[start : end + 1],
+                headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+            )
+
+        return httpx.MockTransport(handler)
+
+    pool = ProxyPool(
+        [hung_ep, good_ep],
+        include_direct=False,
+        initial_latencies={hung_ep.uri: 5.0, good_ep.uri: 50.0},
+    )
+    engine = DownloadEngine(
+        request_timeout_sec=0.1,
+        stall_timeout_sec=0.1,
+        max_chunk_retries=5,
+        transport_factory=factory,
+    )
+    out_file = tmp_path / "guarded.bin"
+    await engine.download(
+        file_id="f_guard",
+        urls=["https://dl.k2s.cc/u0", "https://dl.k2s.cc/u1"],
+        target_path=out_file,
+        proxy_pool=pool,
+        concurrency=2,
+        chunk_size=200,
+    )
+    assert out_file.read_bytes() == payload
+
+
+def test_transfer_store_persistent_handle_and_finalize(tmp_path):
+    target = tmp_path / "out.bin"
+    with TransferStore(target) as store:
+        store.init_or_load(
+            file_id="f_store",
+            total_size=10,
+            chunk_size=5,
+            accept_ranges=True,
+        )
+        asyncio.run(store.write_at(0, b"HELLO"))
+        asyncio.run(store.write_at(5, b"WORLD"))
+        final = store.finalize()
+    assert final == target
+    assert target.read_bytes() == b"HELLOWORLD"

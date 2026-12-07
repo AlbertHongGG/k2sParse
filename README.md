@@ -23,7 +23,6 @@ uv tool install .
 | `k2s info <url>` | 查詢檔案名稱、大小、是否支援免費下載 |
 | `k2s download <url>` | 下載檔案（支援斷點續傳與 Proxy 池） |
 | `k2s proxy <subcommand>` | 管理與測活線上 Proxy（`sources` / `check` / `list`） |
-| `k2s auth <subcommand>` | 管理選用帳號 Token（`login` / `status` / `logout`） |
 
 ---
 
@@ -149,20 +148,7 @@ uv run k2s proxy list [--config PATH]
 
 ---
 
-## 5. 帳號驗證（選用）：`k2s auth`
-
-| 指令 | 說明 |
-| :--- | :--- |
-| `uv run k2s auth login` | 互動輸入帳密並儲存 Token |
-| `uv run k2s auth status` | 查看目前登入狀態 |
-| `uv run k2s auth logout` | 清除已儲存的 Token |
-
-亦可透過環境變數 `K2S_ACCESS_TOKEN` 直接帶入。
-
----
-
 ## 設定與快取位置
 
 - **設定檔**：Windows `%APPDATA%\k2s-cli\config.toml`（Linux/macOS `~/.config/k2s-cli/config.toml`）
-- **Token 檔**：同設定目錄下 `auth.json`
 - **Proxy 快取**：Windows `%LOCALAPPDATA%\k2s-cli\proxies.json`（Linux/macOS `~/.cache/k2s-cli/proxies.json`），預設有效期限 `1800` 秒

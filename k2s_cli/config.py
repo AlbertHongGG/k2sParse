@@ -25,7 +25,6 @@ def default_cache_dir() -> Path:
 @dataclass(slots=True)
 class AppConfig:
     api_domain: str = "k2s.cc"
-    access_token: str | None = None
     default_concurrency: int = 16
     default_chunk_size: int = 4 * 1024 * 1024
     proxy_cache_ttl_sec: int = 1800
@@ -51,10 +50,6 @@ class AppConfig:
     def proxy_cache_file(self) -> Path:
         return self.cache_dir / "proxies.json"
 
-    @property
-    def auth_file(self) -> Path:
-        return self.config_dir / "auth.json"
-
 
 def load_config(config_path: Path | None = None) -> AppConfig:
     cfg = AppConfig()
@@ -63,8 +58,6 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         raw = tomllib.loads(target.read_text(encoding="utf-8"))
         if isinstance(raw.get("api_domain"), str):
             cfg.api_domain = raw["api_domain"]
-        if isinstance(raw.get("access_token"), str):
-            cfg.access_token = raw["access_token"]
         if isinstance(raw.get("default_concurrency"), int):
             cfg.default_concurrency = raw["default_concurrency"]
         if isinstance(raw.get("default_chunk_size"), int):
@@ -73,9 +66,5 @@ def load_config(config_path: Path | None = None) -> AppConfig:
             cfg.proxy_cache_ttl_sec = raw["proxy_cache_ttl_sec"]
         if isinstance(raw.get("max_in_flight_per_proxy"), int):
             cfg.max_in_flight_per_proxy = raw["max_in_flight_per_proxy"]
-
-    env_token = os.environ.get("K2S_ACCESS_TOKEN")
-    if env_token:
-        cfg.access_token = env_token
 
     return cfg
